@@ -1515,12 +1515,57 @@ def _decode_sticker_desc(desc_b64: str) -> Optional[str]:
 _GROUP_XML_PREFIX = re.compile(
     r"^[A-Za-z0-9_.\-]{1,64}(?:@[A-Za-z0-9_.\-]{1,32})?:\n(?=\s*<)"
 )
+_SYSMSG_PLACEHOLDER = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)\$")
 
 
 def _without_group_xml_prefix(content: str) -> str:
     """Remove a sender envelope only when its remainder is XML markup."""
     match = _GROUP_XML_PREFIX.match(content)
     return content[match.end():] if match is not None else content
+
+
+def _extract_sysmsg_template(sys_root) -> Optional[str]:
+    """Expand explicit ``link_profile`` member nicknames in ``sysmsgtemplate``.
+
+    Only explicit nicknames present in ``link_list/link`` are substituted; missing,
+    ambiguous, blank, or non-profile placeholders return ``None`` so the caller
+    keeps its existing fallback without guessing or looking up contacts.
+    """
+    if sys_root.tag != "sysmsg" or sys_root.get("type") != "sysmsgtemplate":
+        return None
+    content = sys_root.find("sysmsgtemplate/content_template")
+    if content is None:
+        return None
+    template = content.findtext("template")
+    if not template:
+        return None
+    required = {match.group(1) for match in _SYSMSG_PLACEHOLDER.finditer(template)}
+    if not required:
+        return None
+
+    values: dict[str, str] = {}
+    seen: set[str] = set()
+    for link in content.findall("link_list/link"):
+        name = link.get("name", "")
+        if name not in required:
+            continue
+        if name in seen:
+            return None
+        seen.add(name)
+        if link.get("type") != "link_profile":
+            continue
+        members = link.findall("memberlist/member")
+        names = [member.findtext("nickname") for member in members]
+        if not names or any(not nickname or not nickname.strip() for nickname in names):
+            continue
+        separator = link.findtext("separator")
+        joiner = "、" if separator is None else separator
+        values[name] = joiner.join(
+            nickname for nickname in names if nickname is not None
+        )
+    if not required.issubset(values):
+        return None
+    return _SYSMSG_PLACEHOLDER.sub(lambda match: values[match.group(1)], template)
 
 
 def _extract_wechat_xml(content: str, msg_type: int) -> str:
@@ -1530,6 +1575,7 @@ def _extract_wechat_xml(content: str, msg_type: int) -> str:
     For msg_type=10000 (system notice), content can be either:
       - plain UTF-8 text ("X 邀请 Y 加入了群聊")
       - XML <sysmsg type="revokemsg"><revokemsg><content>X 撤回了一条消息</content></revokemsg></sysmsg>
+      - XML <sysmsg type="sysmsgtemplate">...</sysmsg> with explicit link_profile nicknames
       - XML <sysmsg type="..."><...></sysmsg> for other system events
 
     Covers type=34 voice / 48 location / 50 voip / 42 business_card. Voice STT
@@ -1550,6 +1596,10 @@ def _extract_wechat_xml(content: str, msg_type: int) -> str:
                 rev = sys_root.find(".//revokemsg/content")
                 if rev is not None and rev.text:
                     return f"[系统] {rev.text.strip()[:200]}"
+                # sysmsgtemplate: expand explicit link_profile nicknames
+                expanded = _extract_sysmsg_template(sys_root)
+                if expanded and expanded.strip():
+                    return f"[系统] {expanded.strip()[:200]}"
                 # generic sysmsg: try to find any leaf text
                 for elem in sys_root.iter():
                     if elem.text and elem.text.strip() and elem.tag not in ("revoketime",):
