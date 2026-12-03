@@ -352,6 +352,87 @@ def _windows_active_environment() -> dict[str, str]:
     return env
 
 
+_POWERSHELL_PARAM_RE = re.compile(r"^-([A-Za-z][A-Za-z0-9_]*)$")
+_POWERSHELL_SWITCH_PARAMS = frozenset(
+    {
+        "nodebugforkey",
+        "requireclosedclient",
+    }
+)
+_POWERSHELL_VALUE_PARAMS = frozenset(
+    {
+        "weixindllpath",
+        "dbpath",
+        "wrappernodepath",
+        "timeoutseconds",
+        "killexisting",
+    }
+)
+
+
+def _split_powershell_script_args(
+    args: List[str],
+) -> tuple[dict[str, object], list[str]]:
+    """Split CLI-style PowerShell tokens into named hashtable and positional args.
+
+    PowerShell splats an array by position rather than parsing ``-Name value``
+    pairs, which sends ``-TimeoutSeconds`` into ``[bool]$KillExisting`` and
+    aborts parameter binding before the debugger script starts.  Splatting a
+    hashtable binds named and switch parameters accurately while keeping any
+    explicit positional arguments intact.
+    """
+    named: dict[str, object] = {}
+    named_keys: dict[str, str] = {}
+    positional: list[str] = []
+
+    def set_named(param_name: str, param_value: object) -> None:
+        key_lower = param_name.lower()
+        previous = named_keys.get(key_lower)
+        if previous is not None and previous != param_name:
+            named.pop(previous, None)
+        named_keys[key_lower] = param_name
+        named[param_name] = param_value
+
+    tokens = [str(token) for token in args]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        match = _POWERSHELL_PARAM_RE.fullmatch(token)
+        if match is None:
+            positional.append(token)
+            index += 1
+            continue
+        name = match.group(1)
+        lower = name.lower()
+        if lower in _POWERSHELL_SWITCH_PARAMS:
+            set_named(name, True)
+            index += 1
+            continue
+        if lower in _POWERSHELL_VALUE_PARAMS:
+            if index + 1 >= len(tokens):
+                raise ValueError(f"missing value for PowerShell parameter: {token}")
+            value: object = tokens[index + 1]
+            if lower == "killexisting":
+                normalized = str(value).strip().lower()
+                if normalized in ("true", "$true"):
+                    value = True
+                elif normalized in ("false", "$false"):
+                    value = False
+            set_named(name, value)
+            index += 2
+            continue
+        if (
+            index + 1 < len(tokens)
+            and _POWERSHELL_PARAM_RE.fullmatch(tokens[index + 1]) is None
+        ):
+            set_named(name, tokens[index + 1])
+            index += 2
+        else:
+            set_named(name, True)
+            index += 1
+    return named, positional
+
+
 def _active_bootstrap(
     *,
     script: Path,
@@ -365,8 +446,12 @@ def _active_bootstrap(
     converted to a ``ScriptBlock`` and invoked from those verified bytes.  This
     removes the former check/use race through a writable launcher file.
     """
+    named_args, positional_args = _split_powershell_script_args(args)
     encoded_args = base64.b64encode(
-        json.dumps(list(args), ensure_ascii=True).encode("utf-8")
+        json.dumps(
+            {"named": named_args, "positional": positional_args},
+            ensure_ascii=True,
+        ).encode("utf-8")
     ).decode("ascii")
     return "\r\n".join(
         (
@@ -375,7 +460,10 @@ def _active_bootstrap(
             f"$expectedHash = {_powershell_literal(script_digest)}",
             f"$outPath = {_powershell_literal(str(out_path))}",
             f"$argsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_args}'))",
-            "$scriptArgs = @((ConvertFrom-Json -InputObject $argsJson))",
+            "$argsPayload = ConvertFrom-Json -InputObject $argsJson",
+            "$scriptArgs = @{}",
+            "foreach ($prop in $argsPayload.named.PSObject.Properties) { $scriptArgs[$prop.Name] = $prop.Value }",
+            "$positionalArgs = @($argsPayload.positional)",
             "$scriptBytes = [IO.File]::ReadAllBytes($scriptPath)",
             "$sha = [Security.Cryptography.SHA256]::Create()",
             "try { $actualHash = ([BitConverter]::ToString($sha.ComputeHash($scriptBytes))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }",
@@ -384,7 +472,7 @@ def _active_bootstrap(
             "if ($scriptText.Length -gt 0 -and [int]$scriptText[0] -eq 0xFEFF) { $scriptText = $scriptText.Substring(1) }",
             "$scriptBlock = [ScriptBlock]::Create($scriptText)",
             "Start-Transcript -LiteralPath $outPath -Force *> $null",
-            "try { & $scriptBlock @scriptArgs } catch { Write-Host ('active extraction failed: ' + $_.Exception.Message) } finally { Stop-Transcript *> $null }",
+            "try { & $scriptBlock @scriptArgs @positionalArgs } catch { Write-Host ('active extraction failed: ' + $_.Exception.Message) } finally { Stop-Transcript *> $null }",
         )
     )
 
