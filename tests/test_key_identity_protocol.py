@@ -88,7 +88,7 @@ def _patch_single_account(
     account = database.parents[2].name
     page = b"stable-salt-0001" + b"p" * (4096 - 16)
     monkeypatch.setattr(cli.wechat_db, "_get_weixin_pids", lambda: [901])
-    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda: root)
+    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: root)
     monkeypatch.setattr(
         cli.wechat_db,
         "find_wxid_dirs",
@@ -155,7 +155,7 @@ def _patch_two_accounts(
     }
     marker = tmp_path / "app-data" / "secrets" / "wechat_key_identity.ref"
     monkeypatch.setattr(cli.wechat_db, "_get_weixin_pids", lambda: [1])
-    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda: root)
+    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: root)
     monkeypatch.setattr(
         cli.wechat_db,
         "load_cached_wechat_key_for_account",

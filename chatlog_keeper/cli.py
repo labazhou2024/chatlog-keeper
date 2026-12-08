@@ -908,7 +908,7 @@ def _probe_wechat() -> dict:
     """
     try:
         running = bool(wechat_db._get_weixin_pids())
-        root = wechat_db.find_weixin_data_root()
+        root = wechat_db.find_weixin_data_root(allow_scan=False)
         wxid_dirs = wechat_db.find_wxid_dirs(root) if root else []
         has_database = any(
             bool(wechat_db.find_msg_databases(wxid_dir))

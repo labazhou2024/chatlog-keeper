@@ -33,7 +33,7 @@ def test_probe_wechat_never_scans(monkeypatch):
     monkeypatch.setattr(wechat_db.WeChatDBReader, "initialize", _no_initialize)
     monkeypatch.setattr(wechat_db, "extract_key_from_weixin", _no_scan)
     monkeypatch.setattr(wechat_db, "_get_weixin_pids", lambda: [4321])
-    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda: Path("X:/fake/xwechat_files"))
+    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: Path("X:/fake/xwechat_files"))
     monkeypatch.setattr(wechat_db, "find_wxid_dirs", lambda root: [Path("X:/fake/xwechat_files/wxid_demo")])
     monkeypatch.setattr(
         wechat_db,
@@ -58,7 +58,7 @@ def test_probe_wechat_closed_client_with_database_still_needs_key(monkeypatch):
     monkeypatch.setattr(
         wechat_db,
         "find_weixin_data_root",
-        lambda: Path("X:/fake/xwechat_files"),
+        lambda *_args, **_kwargs: Path("X:/fake/xwechat_files"),
     )
     monkeypatch.setattr(
         wechat_db,
@@ -92,7 +92,7 @@ def test_probe_wechat_available_with_cached_key(monkeypatch, tmp_path):
     monkeypatch.setattr(wechat_db.WeChatDBReader, "initialize",
                         lambda self: (_ for _ in ()).throw(AssertionError("no scan in probe")))
     monkeypatch.setattr(wechat_db, "_get_weixin_pids", lambda: [1])
-    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda: tmp_path)
+    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: tmp_path)
     account_dir = tmp_path / "wxid_demo"
     database = account_dir / "db_storage" / "message" / "message_0.db"
     database.parent.mkdir(parents=True)
@@ -128,7 +128,7 @@ def test_probe_wechat_rejects_a_cached_key_for_the_wrong_account(
     database.parent.mkdir(parents=True)
     database.write_bytes(b"page")
     monkeypatch.setattr(wechat_db, "_get_weixin_pids", lambda: [1])
-    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda: tmp_path)
+    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: tmp_path)
     monkeypatch.setattr(wechat_db, "find_wxid_dirs", lambda _root: [account_dir])
     monkeypatch.setattr(wechat_db, "find_msg_databases", lambda _root: [database])
     monkeypatch.setattr(
@@ -373,7 +373,7 @@ def test_wechat_initialize_total_budget_early_stop(monkeypatch, tmp_path):
     for db in dbs:
         db.write_bytes(b"\x00" * 4096)
 
-    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda: tmp_path)
+    monkeypatch.setattr(wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: tmp_path)
     monkeypatch.setattr(wechat_db, "find_wxid_dirs", lambda root: [tmp_path])
     monkeypatch.setattr(wechat_db, "find_msg_databases", lambda d: dbs)
     monkeypatch.setattr(wechat_db, "load_cached_wechat_key", lambda: None)

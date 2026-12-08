@@ -147,7 +147,7 @@ def scan_for_wechat_data_root(name: str = "xwechat_files") -> Optional[Path]:
                         except OSError:
                             continue
                         lowered = entry.name.lower()
-                        if lowered == target:
+                        if lowered == target and depth + 1 <= _SCAN_MAX_DEPTH:
                             found = Path(entry.path)
                             # The data root holds per-account wxid_* folders;
                             # an empty match is some other program's folder.
@@ -159,6 +159,7 @@ def scan_for_wechat_data_root(name: str = "xwechat_files") -> Optional[Path]:
                                     return found
                             except OSError:
                                 continue
+                            continue
                         if lowered in _SCAN_SKIP_NAMES or lowered.startswith("."):
                             continue
                         if depth + 1 <= _SCAN_MAX_DEPTH:

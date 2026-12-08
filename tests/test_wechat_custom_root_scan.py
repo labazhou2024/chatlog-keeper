@@ -17,6 +17,26 @@ def _os_proxy(platform_name, scandir=None):
     )
 
 
+class _FakeEntries:
+    def __init__(self, entries):
+        self._entries = entries
+
+    def __enter__(self):
+        return iter(self._entries)
+
+    def __exit__(self, *_args):
+        return False
+
+
+def _fake_entry(name, path, is_dir):
+    return SimpleNamespace(name=name, path=str(path), is_dir=is_dir)
+
+
+def _sorted_scandir(path):
+    with os.scandir(path) as entries:
+        return _FakeEntries(sorted(entries, key=lambda entry: entry.name))
+
+
 @pytest.fixture
 def scan_root(tmp_path, monkeypatch):
     drive = tmp_path / "fake-drive"
@@ -113,10 +133,13 @@ def win32_discovery(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_data_root_falls_back_to_scan(win32_discovery, monkeypatch):
-    scanned = win32_discovery / "relocated" / "xwechat_files"
-    scanned.mkdir(parents=True)
-    monkeypatch.setattr(_paths, "scan_for_wechat_data_root", lambda: scanned)
+def test_data_root_falls_back_to_scan(win32_discovery, tmp_path, monkeypatch):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    scanned = drive / "relocated" / "xwechat_files"
+    (scanned / "wxid_synthetic_account").mkdir(parents=True)
+    monkeypatch.setattr(_paths, "os", _os_proxy("nt"))
+    monkeypatch.setattr(_paths, "all_drive_roots", lambda: [drive])
 
     assert wechat_db.find_weixin_data_root() == scanned
 
@@ -172,3 +195,96 @@ def test_non_windows_discovery_never_scans(win32_discovery, monkeypatch):
 
     monkeypatch.setattr(_paths, "scan_for_wechat_data_root", unexpected)
     assert wechat_db.find_weixin_data_root() is None
+
+
+def test_explicit_no_scan_skips_fallback(win32_discovery, monkeypatch):
+    def unexpected():
+        pytest.fail("allow_scan=False must skip the bounded fallback scan")
+
+    monkeypatch.setattr(_paths, "scan_for_wechat_data_root", unexpected)
+    assert wechat_db.find_weixin_data_root(allow_scan=False) is None
+
+
+@pytest.mark.parametrize(
+    "segments,expected",
+    [
+        (("a", "b", "c"), True),
+        (("a", "b", "c", "d"), False),
+    ],
+)
+def test_scan_depth_boundary(scan_root, segments, expected):
+    store = scan_root.joinpath(*segments, "xwechat_files")
+    (store / "wxid_synthetic_account").mkdir(parents=True)
+
+    assert (_paths.scan_for_wechat_data_root() == store) is expected
+
+
+def test_scan_respects_time_budget(scan_root, monkeypatch):
+    store = scan_root / "xwechat_files"
+    (store / "wxid_synthetic_account").mkdir(parents=True)
+    # A negative budget forces the deadline check to fail before the first visit.
+    monkeypatch.setattr(_paths, "_SCAN_BUDGET_SECONDS", -1.0)
+
+    assert _paths.scan_for_wechat_data_root() is None
+
+
+def test_scan_checks_every_drive_root(tmp_path, monkeypatch):
+    first = tmp_path / "first-drive"
+    first.mkdir()
+    second = tmp_path / "second-drive"
+    second.mkdir()
+    store = second / "relocated" / "xwechat_files"
+    (store / "wxid_synthetic_account").mkdir(parents=True)
+    monkeypatch.setattr(_paths, "os", _os_proxy("nt"))
+    monkeypatch.setattr(_paths, "all_drive_roots", lambda: [first, second])
+
+    assert _paths.scan_for_wechat_data_root() == store
+
+
+def test_scan_survives_failed_is_dir(scan_root, monkeypatch):
+    store = scan_root / "xwechat_files"
+    (store / "wxid_synthetic_account").mkdir(parents=True)
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError("synthetic denial")
+
+    def fake_scandir(path):
+        if Path(path) == scan_root:
+            return _FakeEntries(
+                [
+                    _fake_entry("unreadable", scan_root / "unreadable", refused),
+                    _fake_entry("xwechat_files", store, lambda *_a, **_k: True),
+                ]
+            )
+        return os.scandir(path)
+
+    monkeypatch.setattr(_paths, "os", _os_proxy("nt", fake_scandir))
+
+    assert _paths.scan_for_wechat_data_root() == store
+
+
+def test_empty_match_does_not_consume_directory_budget(scan_root, monkeypatch):
+    (scan_root / "xwechat_files").mkdir()
+    store = scan_root / "z-real" / "xwechat_files"
+    (store / "wxid_synthetic_account").mkdir(parents=True)
+    monkeypatch.setattr(_paths, "_SCAN_MAX_DIRS", 2)
+    monkeypatch.setattr(_paths, "os", _os_proxy("nt", _sorted_scandir))
+
+    assert _paths.scan_for_wechat_data_root() == store
+
+
+def test_probe_disables_bounded_root_scan(monkeypatch, tmp_path):
+    from chatlog_keeper import cli
+
+    seen = []
+
+    def fake_find(*_args, **kwargs):
+        seen.append(kwargs.get("allow_scan"))
+        return tmp_path
+
+    monkeypatch.setattr(wechat_db, "_get_weixin_pids", lambda: [])
+    monkeypatch.setattr(wechat_db, "find_weixin_data_root", fake_find)
+    monkeypatch.setattr(wechat_db, "find_wxid_dirs", lambda _root: [])
+
+    cli._probe_wechat()
+    assert seen == [False]

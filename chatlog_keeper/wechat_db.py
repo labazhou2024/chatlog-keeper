@@ -342,8 +342,11 @@ def _configured_windows_data_root() -> Optional[Path]:
     return None
 
 
-def find_weixin_data_root() -> Optional[Path]:
+def find_weixin_data_root(allow_scan: bool = True) -> Optional[Path]:
     """Locate the Weixin/WeChat user-data root, machine-neutrally.
+
+    ``allow_scan=False`` skips the bounded Windows fallback so latency-sensitive
+    status probes keep their existing fast path.
 
     The 4.x default is ``<drive>/wechat files/xwechat_files`` and users can also
     relocate it directly to ``<drive>/xwechat_files``; 3.x used
@@ -398,7 +401,7 @@ def find_weixin_data_root() -> Optional[Path]:
                 return c
         except OSError:
             continue
-    if sys.platform == "win32":
+    if sys.platform == "win32" and allow_scan:
         scanned = scan_for_wechat_data_root()
         if scanned is not None:
             logger.info(f"Found Weixin data root by scan: {scanned}")
