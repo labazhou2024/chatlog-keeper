@@ -63,7 +63,7 @@ def _patch_wechat_probe(
         for database in databases
     }
     monkeypatch.setattr(cli.wechat_db, "_get_weixin_pids", lambda: [])
-    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda: root)
+    monkeypatch.setattr(cli.wechat_db, "find_weixin_data_root", lambda *_args, **_kwargs: root)
     monkeypatch.setattr(
         cli.wechat_db,
         "find_wxid_dirs",

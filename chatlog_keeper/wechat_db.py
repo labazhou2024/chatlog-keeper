@@ -342,8 +342,11 @@ def _configured_windows_data_root() -> Optional[Path]:
     return None
 
 
-def find_weixin_data_root() -> Optional[Path]:
+def find_weixin_data_root(allow_scan: bool = True) -> Optional[Path]:
     """Locate the Weixin/WeChat user-data root, machine-neutrally.
+
+    ``allow_scan=False`` skips the bounded Windows fallback so latency-sensitive
+    status probes keep their existing fast path.
 
     The 4.x default is ``<drive>/wechat files/xwechat_files`` and users can also
     relocate it directly to ``<drive>/xwechat_files``; 3.x used
@@ -355,8 +358,13 @@ def find_weixin_data_root() -> Optional[Path]:
       3. every logical drive root: ``<drive>/wechat files/xwechat_files`` +
          ``<drive>/xwechat_files`` + ``<drive>/WeChat Files``
       4. real Documents + OneDrive variants
+      5. on Windows, a bounded scan for a relocated ``xwechat_files`` folder
     """
-    from chatlog_keeper.core._paths import all_drive_roots, candidate_documents_roots
+    from chatlog_keeper.core._paths import (
+        all_drive_roots,
+        candidate_documents_roots,
+        scan_for_wechat_data_root,
+    )
 
     candidates: list = []
     env = os.environ.get("CHATLOG_WECHAT_DATA_ROOT", "").strip()
@@ -393,6 +401,11 @@ def find_weixin_data_root() -> Optional[Path]:
                 return c
         except OSError:
             continue
+    if sys.platform == "win32" and allow_scan:
+        scanned = scan_for_wechat_data_root()
+        if scanned is not None:
+            logger.info(f"Found Weixin data root by scan: {scanned}")
+            return scanned
     logger.warning("Could not locate Weixin data root; set CHATLOG_WECHAT_DATA_ROOT to override")
     return None
 
