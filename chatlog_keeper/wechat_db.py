@@ -1007,6 +1007,7 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
             first[:16],
             temporary_output,
             decrypt_page=decrypt_page,
+            mac_key=mac_key,
         )
         os.replace(temporary_output, output_path)
         temporary_output = None
@@ -1100,6 +1101,7 @@ def _apply_wechat_wal(
     salt: bytes,
     output_path: Path,
     *,
+    mac_key: Optional[bytes] = None,
     decrypt_page: Optional[Callable[[bytes, int], Optional[bytes]]] = None,
 ) -> int:
     """Apply authenticated frames, rebuilding only a stale copied WAL index.
@@ -1119,7 +1121,16 @@ def _apply_wechat_wal(
         else wal_path.name + "-shm"
     )
     if decrypt_page is None:
-        decrypt_page = _wechat_page_decryptor(page_key, _wechat_mac_key(page_key, salt))
+        if mac_key is None:
+            mac_key = _wechat_mac_key(page_key, salt)
+        decrypt_page = _wechat_page_decryptor(page_key, mac_key)
+
+    def batch_for_frames(count):
+        # A caller supplying a custom page oracle alone retains scalar replay.
+        if mac_key is not None:
+            return _wechat_native.wal_batch_decryptor(count, page_key, mac_key)
+        return None
+
     try:
         indexed_plan = _wal.inspect_wal(
             wal_path,
@@ -1132,6 +1143,7 @@ def _apply_wechat_wal(
             output_path,
             decrypt_page,
             expected_page_size=4096,
+            batch_for_frames=batch_for_frames,
         )
 
     # A checksummed SHM header can still lag a newer complete WAL commit (for
@@ -1153,6 +1165,7 @@ def _apply_wechat_wal(
                 output_path,
                 decrypt_page,
                 expected_page_size=4096,
+                batch_for_frames=batch_for_frames,
             )
 
     return _wal.apply_wal(
@@ -1161,6 +1174,7 @@ def _apply_wechat_wal(
         decrypt_page,
         shm_path=shm_path,
         expected_page_size=4096,
+        batch_for_frames=batch_for_frames,
     )
 
 

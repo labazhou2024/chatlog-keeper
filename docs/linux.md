@@ -165,7 +165,10 @@ uses Python if the package-local library is missing or fails to load.
 
 The native path computes WAL frame checksums, derives password-mode keys and authenticates and decrypts
 pages in 4 MiB batches with Rayon. The page-one checks, verified-key cache,
-WAL replay, and atomic output publication are shared with Python.
+WAL commit boundary selection, and atomic output publication are shared with Python.
+At 1,024 committed WAL frames the reader switches to two-pass native replay in batches
+of up to 256 frames. Smaller commits and installations without the batch ABI use
+per-frame replay.
 `RAYON_NUM_THREADS` controls the Rayon pool size.
 
 To compare both backends on an existing synthetic dataset, run

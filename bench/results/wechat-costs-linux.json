@@ -1,0 +1,716 @@
+{
+  "page_cache": "inputs read before timing; no OS cache eviction",
+  "application_cache": "fresh process per reader",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.41",
+  "seed": 20261209,
+  "rayon_threads": 8,
+  "reader_workers": 8,
+  "profiles": {
+    "medium": {
+      "reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.8175712630618364,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.003031680011190474,
+              "kdf": 0.21395968471188098,
+              "snapshot": 0.00588325213175267,
+              "decrypt": 0.5059164700796828,
+              "wal": 0.008662088075652719,
+              "query": 0.08004781894851476
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 57.60546875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.6488515440141782,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.0032420740462839603,
+              "kdf": 0.2693357759853825,
+              "snapshot": 0.00793805392459035,
+              "decrypt": 0.26885508105624467,
+              "wal": 0.010458025964908302,
+              "query": 0.08895221014972776
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 57.8671875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.6363885110476986,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.0036582269240170717,
+              "kdf": 0.2717467544134706,
+              "snapshot": 0.00799589091911912,
+              "decrypt": 0.27817158366087824,
+              "wal": 0.010397221078164876,
+              "query": 0.06431884993799031
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 57.9453125
+          }
+        ],
+        "median_s": 0.6488515440141782,
+        "range_s": 0.1811827520141378
+      },
+      "pipe_reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.6079557180637494,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.0035565390717238188,
+              "kdf": 0.27813416079152375,
+              "snapshot": 0.008204349083825946,
+              "decrypt": 0.23450046428479254,
+              "wal": 0.011972510837949812,
+              "query": 0.07151529204566032
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 82.015625
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.5518501750193536,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.0031670820899307728,
+              "kdf": 0.2444666970986873,
+              "snapshot": 0.007828386034816504,
+              "decrypt": 0.21027112775482237,
+              "wal": 0.010381628992035985,
+              "query": 0.07566041511017829
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 81.8125
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.6293910319218412,
+            "per_shard": [],
+            "bytes": 598130688,
+            "stages_seconds": {
+              "initialize": 0.0030177070293575525,
+              "kdf": 0.21275201707612723,
+              "snapshot": 0.005535213043913245,
+              "decrypt": 0.31692098977509886,
+              "wal": 0.011750292149372399,
+              "query": 0.07934661291074008
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 81.80078125
+          }
+        ],
+        "median_s": 0.6079557180637494,
+        "range_s": 0.07754085690248758
+      },
+      "largest": {
+        "shard": "message_2.db",
+        "runs": [
+          {
+            "mode": "cold",
+            "kdf_calls": 1,
+            "kdf_s": 0.10493139398749918,
+            "page1_auth_s": 9.633507579565048e-05,
+            "stream_cpu_s": 0.49464028400000004,
+            "read_bytes": 209231872,
+            "write_bytes": 209231872,
+            "shard_wall_s": 0.26276243408210576,
+            "read_s": 0.063556589,
+            "batch_crypto_wall_s": 0.056078918,
+            "write_s": 0.020163768,
+            "peak_rss_mib": 36.73046875
+          },
+          {
+            "mode": "verified_key_hit",
+            "kdf_calls": 0,
+            "kdf_s": 0.0,
+            "page1_auth_s": 4.003802314400673e-05,
+            "stream_cpu_s": 0.510677638,
+            "read_bytes": 209231872,
+            "write_bytes": 209231872,
+            "shard_wall_s": 0.12021063105203211,
+            "read_s": 0.038271577,
+            "batch_crypto_wall_s": 0.062851903,
+            "write_s": 0.017802631,
+            "peak_rss_mib": 37.1875
+          }
+        ],
+        "pipe_cold": {
+          "variant": "rust",
+          "ok": true,
+          "elapsed": 0.18098061997443438,
+          "per_shard": [
+            0.1809519270900637
+          ],
+          "bytes": 209235968,
+          "peak_rss_mb": 40.8984375
+        }
+      },
+      "sha256": {
+        "message_0.db": "d8aaa658a6fae28e366b79cc5357eadd5393bdb89ae2e9cb77fdb2dc5ab1ad3c",
+        "message_1.db": "8f00e3ee0ae6d2a4bbfd1756b520ac553a6cedd36f40a3369cdbbf06b56cd19e",
+        "message_2.db": "fbd647f21472b62ea7eb45ea6a8c85552114a9cbd00de0bdd892da1f2bb64eb6",
+        "message_3.db": "ac1b11b31843986989083c307ebb659ae982576eb5d70ab09e8e98104ba83cc8",
+        "message_4.db": "5988cf61adc55c0ff67a7ca8bd8733fa109a0bad18b7a75554b6e690fdae2f28",
+        "message_5.db": "12bb9c3d0acb8e944d9f9a62d3fb839ab7166388bb733bcb74fd9d00b9495b65",
+        "contact.db": "4488a9cbcce308a43ac593403c4383ffa41b7d5eb93d10f9aef8e1ee583ab87f"
+      },
+      "quick_check": "ok"
+    },
+    "large": {
+      "reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 2.4953118599951267,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.004265179974026978,
+              "kdf": 0.29851686279289424,
+              "snapshot": 0.013212006073445082,
+              "decrypt": 2.029356789193116,
+              "wal": 0.07326079101767391,
+              "query": 0.07661611493676901
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 66.71484375
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 2.2640149380313233,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.0037232100730761886,
+              "kdf": 0.317713416996412,
+              "snapshot": 0.007561065838672221,
+              "decrypt": 1.7884436370804906,
+              "wal": 0.05575710698030889,
+              "query": 0.09073737007565796
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 67.0625
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 1.711891578976065,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.002469989936798811,
+              "kdf": 0.2945220721885562,
+              "snapshot": 0.009286017855629325,
+              "decrypt": 1.2684385726461187,
+              "wal": 0.041230467380955815,
+              "query": 0.0958745579700917
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 66.984375
+          }
+        ],
+        "median_s": 2.2640149380313233,
+        "range_s": 0.7834202810190618
+      },
+      "pipe_reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 2.011516057071276,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.004311652039177716,
+              "kdf": 0.4294736961601302,
+              "snapshot": 0.06320831400807947,
+              "decrypt": 1.2171404076507315,
+              "wal": 0.06394397304393351,
+              "query": 0.233357799006626
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 98.32421875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 2.0186430589528754,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.0038298689760267735,
+              "kdf": 0.2894637951394543,
+              "snapshot": 0.00777975027449429,
+              "decrypt": 1.5585956127615646,
+              "wal": 0.061056157923303545,
+              "query": 0.09784271486569196
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 97.9921875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 1.9916323659708723,
+            "per_shard": [],
+            "bytes": 1910628352,
+            "stages_seconds": {
+              "initialize": 0.0026990181067958474,
+              "kdf": 0.3042474758112803,
+              "snapshot": 0.0092200260842219,
+              "decrypt": 1.5524628532584757,
+              "wal": 0.04027024481911212,
+              "query": 0.08265144703909755
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 98.3828125
+          }
+        ],
+        "median_s": 2.011516057071276,
+        "range_s": 0.027010692982003093
+      },
+      "largest": {
+        "shard": "message_3.db",
+        "runs": [
+          {
+            "mode": "cold",
+            "kdf_calls": 1,
+            "kdf_s": 0.10655545606277883,
+            "page1_auth_s": 9.8800053820014e-05,
+            "stream_cpu_s": 0.926557555,
+            "read_bytes": 383094784,
+            "write_bytes": 383094784,
+            "shard_wall_s": 0.3480232759611681,
+            "read_s": 0.081409372,
+            "batch_crypto_wall_s": 0.105562396,
+            "write_s": 0.045526156,
+            "peak_rss_mib": 37.84375
+          },
+          {
+            "mode": "verified_key_hit",
+            "kdf_calls": 0,
+            "kdf_s": 0.0,
+            "page1_auth_s": 3.594416193664074e-05,
+            "stream_cpu_s": 0.9101078380000001,
+            "read_bytes": 383094784,
+            "write_bytes": 383094784,
+            "shard_wall_s": 0.22130145295523107,
+            "read_s": 0.071633207,
+            "batch_crypto_wall_s": 0.107570223,
+            "write_s": 0.036439365,
+            "peak_rss_mib": 37.9765625
+          }
+        ],
+        "pipe_cold": {
+          "variant": "rust",
+          "ok": true,
+          "elapsed": 0.2472881160210818,
+          "per_shard": [
+            0.2472559300949797
+          ],
+          "bytes": 383098880,
+          "peak_rss_mb": 40.91015625
+        }
+      },
+      "sha256": {
+        "message_0.db": "f3d1dac4f54d18c84985405a220e6cf06d0df633ca8cf773f787f50b0dfb1170",
+        "message_1.db": "2e33052c3e362f0c96ec344ae2ae20f55c97db91e5fc5375a8399ce102b100c7",
+        "message_2.db": "58dbb3baf9154be0de81fb687571feb0b11be326c89a5044fb23d48f68db1c45",
+        "message_3.db": "fa55946d11da8f43a0134ba7ba07b5b74cde50381e6c6689118341637fe77869",
+        "message_4.db": "98f5310e419e28792bb530fcbcec1767b58e52398fa650ddee98a96019caa7bd",
+        "message_5.db": "406b364cb3153f77c43d078e11e8adb4890d2a6eb25ee333490aa19200f9fcdd",
+        "message_6.db": "8bb7e819500240485909af7788fe272bfc553eec879083e8b4c355e1545b5cf1",
+        "message_7.db": "c4c89bc95e1b1a1fc1f394a2a6e8723f022fc041fca3964984e4d9b30de2a600",
+        "contact.db": "767b0c283f3d02663e1dbc57cd0e8c87113776ec9f0ef1c22d87efd4935122b2"
+      },
+      "quick_check": "ok"
+    },
+    "none": {
+      "reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.31313764303922653,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0005382879171520472,
+              "kdf": 0.10386488714721054,
+              "snapshot": 0.013986508012749255,
+              "decrypt": 0.12160363292787224,
+              "wal": 0.0003140500048175454,
+              "query": 0.07072143396362662
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.5859375
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.2834266290301457,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0005311230197548866,
+              "kdf": 0.10231511888559908,
+              "snapshot": 0.00873030791990459,
+              "decrypt": 0.11278746707830578,
+              "wal": 0.0002401210367679596,
+              "query": 0.05683974199928343
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.8828125
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.3178694280795753,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0005280670011416078,
+              "kdf": 0.10360770206898451,
+              "snapshot": 0.012635583057999611,
+              "decrypt": 0.12226145679596812,
+              "wal": 0.00025545910466462374,
+              "query": 0.07658532296773046
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.5078125
+          }
+        ],
+        "median_s": 0.31313764303922653,
+        "range_s": 0.034442799049429595
+      },
+      "batch_reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.29926365602295846,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0005673891864717007,
+              "kdf": 0.10707925085444003,
+              "snapshot": 0.009352928027510643,
+              "decrypt": 0.12025252194143832,
+              "wal": 8.171703666448593e-05,
+              "query": 0.05987385904882103
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.68359375
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.2882774410536513,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.000559962005354464,
+              "kdf": 0.10671351593919098,
+              "snapshot": 0.008516727015376091,
+              "decrypt": 0.11119709524791688,
+              "wal": 8.047290612012148e-05,
+              "query": 0.059138973942026496
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.84375
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.2834642369998619,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.000559929059818387,
+              "kdf": 0.10440523293800652,
+              "snapshot": 0.008004498085938394,
+              "decrypt": 0.1047584239859134,
+              "wal": 7.549603469669819e-05,
+              "query": 0.06359900895040482
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.734375
+          }
+        ],
+        "median_s": 0.2882774410536513,
+        "range_s": 0.01579941902309656
+      },
+      "physical_frames": 0,
+      "committed_frames": 0,
+      "sha256": {
+        "message_0.db": "b1243cc6d9f74f8ee09247d9f94a7a9ddad0d87e010c4d4da1c38a169b021285"
+      },
+      "quick_check": "ok"
+    },
+    "short": {
+      "reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.5430224420269951,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007562441751360893,
+              "kdf": 0.10164292785339057,
+              "snapshot": 0.011579092009924352,
+              "decrypt": 0.11885603703558445,
+              "wal": 0.0028496719896793365,
+              "query": 0.3052481700433418
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.859375
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.2971724569797516,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007416600128635764,
+              "kdf": 0.10789663798641413,
+              "snapshot": 0.009223644970916212,
+              "decrypt": 0.11682104703504592,
+              "wal": 0.0025327809853479266,
+              "query": 0.05798603605944663
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.76953125
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.29080775508191437,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007533729076385498,
+              "kdf": 0.10282499203458428,
+              "snapshot": 0.008843544055707753,
+              "decrypt": 0.1155777369858697,
+              "wal": 0.0024373140186071396,
+              "query": 0.05830278398934752
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.71875
+          }
+        ],
+        "median_s": 0.2971724569797516,
+        "range_s": 0.25221468694508076
+      },
+      "batch_reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.29400128999259323,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007694300729781389,
+              "kdf": 0.10551315592601895,
+              "snapshot": 0.010171956033445895,
+              "decrypt": 0.11833242606371641,
+              "wal": 0.0012346339644864202,
+              "query": 0.05583766696508974
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.6953125
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.3128121339250356,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007996150525286794,
+              "kdf": 0.11114292999263853,
+              "snapshot": 0.00982626702170819,
+              "decrypt": 0.12822889897506684,
+              "wal": 0.0011826909612864256,
+              "query": 0.05956779606640339
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.65625
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.30939168797340244,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007242311257869005,
+              "kdf": 0.10872281587217003,
+              "snapshot": 0.009321782039478421,
+              "decrypt": 0.11506773298606277,
+              "wal": 0.0011379750212654471,
+              "query": 0.07237953692674637
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.7265625
+          }
+        ],
+        "median_s": 0.30939168797340244,
+        "range_s": 0.018810843932442367
+      },
+      "physical_frames": 4368,
+      "committed_frames": 25,
+      "sha256": {
+        "message_0.db": "d8c52a8ebec79f82f2059f488ea124107ab6b2fe7e911695d057d160b8d5b416"
+      },
+      "quick_check": "ok"
+    },
+    "high": {
+      "reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.5648471930762753,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007178729865700006,
+              "kdf": 0.10519268095958978,
+              "snapshot": 0.011071990011259913,
+              "decrypt": 0.11841839808039367,
+              "wal": 0.25933053996413946,
+              "query": 0.0681839189492166
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.65625
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.572056790930219,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.000770439044572413,
+              "kdf": 0.10570757591631263,
+              "snapshot": 0.00964334502350539,
+              "decrypt": 0.11159264505840838,
+              "wal": 0.2681638529757038,
+              "query": 0.07399209693539888
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.76953125
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.5575821149395779,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007578108925372362,
+              "kdf": 0.10318748804274946,
+              "snapshot": 0.0098700609523803,
+              "decrypt": 0.10442004108335823,
+              "wal": 0.27574694296345115,
+              "query": 0.06150794599670917
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.73828125
+          }
+        ],
+        "median_s": 0.5648471930762753,
+        "range_s": 0.014474675990641117
+      },
+      "batch_reader": {
+        "runs": [
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.3808403400471434,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007956440094858408,
+              "kdf": 0.10694602597504854,
+              "snapshot": 0.01017409295309335,
+              "decrypt": 0.12017011689022183,
+              "wal": 0.07846054108813405,
+              "query": 0.062188560026697814
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.6171875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.4049089839681983,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0008005769923329353,
+              "kdf": 0.10837876901496202,
+              "snapshot": 0.010071975062601268,
+              "decrypt": 0.1226403689943254,
+              "wal": 0.07994138996582478,
+              "query": 0.08109364192932844
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.71875
+          },
+          {
+            "variant": "end_to_end_reader",
+            "ok": true,
+            "elapsed": 0.418798511964269,
+            "per_shard": [],
+            "bytes": 183058432,
+            "stages_seconds": {
+              "initialize": 0.0007503350498154759,
+              "kdf": 0.10502954688854516,
+              "snapshot": 0.011383509961888194,
+              "decrypt": 0.10896316613070667,
+              "wal": 0.08657562092412263,
+              "query": 0.10404856305103749
+            },
+            "rows_returned": 500,
+            "peak_rss_mb": 37.71484375
+          }
+        ],
+        "median_s": 0.4049089839681983,
+        "range_s": 0.03795817191712558
+      },
+      "physical_frames": 4368,
+      "committed_frames": 4113,
+      "sha256": {
+        "message_0.db": "734c555058d0cb76c5901b68f9041c0d319647713bbe5eccde52e7287cf82711"
+      },
+      "quick_check": "ok"
+    }
+  }
+}

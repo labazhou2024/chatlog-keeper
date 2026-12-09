@@ -144,7 +144,7 @@ Linux 独立包默认内置加速库。在 Linux 上运行 `pip install .` 时�
 
 脚本将 release 版动态库安装到 `chatlog_keeper/scripts/libchatlog_wechat_decrypt.so`。新进程自动加载包内的动态库，缺失或加载失败时自动使用 Python。删除已安装包内的该文件并重启程序即可切回 Python。
 
-两条路径共用第一页验证、已验证密钥缓存、WAL 重放和临时文件发布逻辑。Rust 后端还负责 WAL 帧的累积校验和计算、密码模式的 PBKDF2 派生，并以 4 MiB 为单位读取后续页面，在 Rayon 线程池中逐页认证和解密。可通过 `RAYON_NUM_THREADS` 调整线程数。
+两条路径共用第一页验证、已验证密钥缓存、WAL 提交边界选择和临时文件发布逻辑。达到 1,024 个已提交帧时，新版原生库每批最多处理 256 帧；短提交、旧版库和纯 Python 环境沿用逐帧重放。Rust 后端还负责 WAL 帧的累积校验和计算、密码模式的 PBKDF2 派生，并以 4 MiB 为单位读取后续页面，在 Rayon 线程池中逐页认证和解密。可通过 `RAYON_NUM_THREADS` 调整线程数。
 
 用合成库复现对比（将 `small` 换为 `medium` 或 `large` 可切换规模）：
 
@@ -154,3 +154,5 @@ python bench/synthetic_wechat_bench.py --phase benchmark --fixture-dir bench/dat
 ```
 
 `production` 固定使用 Python 基线，显式选择 `rust` 时必须成功加载动态库。基准对各分片比较 SHA-256，并对两个后端的明文分别执行 SQLite 完整性检查。
+
+最大分片的分阶段计时、medium/large 首批延迟和活跃 WAL 的对照结果见[合成 reader 成本实验](wechat-costs.md)。

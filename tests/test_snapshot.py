@@ -557,7 +557,8 @@ def test_wechat_main_db_rejects_page_two_tampering_without_mutating_output(
     assert list(tmp_path.glob(".plain.db.*.tmp")) == []
 
 
-def test_wechat_rejects_corruption_after_first_native_batch(tmp_path):
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_wechat_rejects_corruption_after_first_native_batch(tmp_path, pipeline):
     key = bytes(range(32))
     salt = bytes(range(16))
     encrypted = tmp_path / "message.db"
@@ -569,7 +570,14 @@ def test_wechat_rejects_corruption_after_first_native_batch(tmp_path):
     output = tmp_path / "plain.db"
     output.write_bytes(b"previous snapshot")
 
-    assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
+    if pipeline:
+        if not hasattr(wechat_db._wechat_native.backend(), "wechat_stream_pipe_v1"):
+            pytest.skip("requires native bench feature")
+        from bench.wechat_costs import pipe_enabled
+        with pipe_enabled():
+            assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
+    else:
+        assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
     assert output.read_bytes() == b"previous snapshot"
     assert list(tmp_path.glob(".plain.db.*.tmp")) == []
 
@@ -837,7 +845,93 @@ def test_wechat_startup_scavenger_removes_dead_owner_but_skips_live_owner(
     assert wechat_db._remove_decrypted_cache_file(live_plaintext, live_dir)
 
 
-def test_apply_wechat_wal_committed_frame(tmp_path):
+@pytest.fixture(params=["default", "batch"])
+def wal_backend(request, monkeypatch):
+    if request.param == "batch":
+        if not hasattr(wechat_db._wechat_native.backend(), "wechat_wal_batch_v1"):
+            pytest.skip("requires native WAL batch ABI")
+        monkeypatch.setattr(wechat_db._wechat_native, "WAL_BATCH_MIN_FRAMES", 1)
+
+
+def test_wal_batch_dispatch_uses_commit_boundary_and_optional_abi(monkeypatch):
+    native = wechat_db._wechat_native
+    threshold = native.WAL_BATCH_MIN_FRAMES
+    key = bytes(32)
+    lib = Mock()
+    monkeypatch.setattr(native, "backend", lambda: lib)
+    assert native.wal_batch_decryptor(threshold - 1, key, key) is None
+    assert callable(native.wal_batch_decryptor(threshold, key, key))
+    monkeypatch.setattr(native, "backend", lambda: object())
+    assert native.wal_batch_decryptor(threshold, key, key) is None
+
+
+@pytest.mark.parametrize("below_threshold", [True, False])
+def test_default_batch_replay_counts_only_committed_frames(tmp_path, monkeypatch, below_threshold):
+    native = wechat_db._wechat_native
+    lib = native.backend()
+    if not hasattr(lib, "wechat_wal_batch_v1"):
+        pytest.skip("requires native WAL batch ABI")
+
+    key, salt = bytes(range(32)), bytes(range(16))
+    page = _encrypted_page(key, salt, 2, b"B")
+    last = _encrypted_page(key, salt, 2, b"C")
+    count = native.WAL_BATCH_MIN_FRAMES - int(below_threshold)
+    frames = [(2, 0, page)] * (count - 1) + [(2, 2, last), (2, 0, page)]
+    wal = tmp_path / "message.db-wal"
+    wal.write_bytes(_wal_bytes(frames)[0])
+    output = tmp_path / "plain.db"
+    output.write_bytes(bytes(3 * 4096))
+
+    batch = Mock(wraps=lib.wechat_wal_batch_v1)
+    monkeypatch.setattr(lib, "wechat_wal_batch_v1", batch)
+    assert wechat_db._apply_wechat_wal(wal, key, salt, output) == count
+    assert output.stat().st_size == 8192
+    assert output.read_bytes()[4096:8112] == b"C" * 4016
+    calls = [(call.args[1], call.args[-1]) for call in batch.call_args_list]
+    expected = [] if below_threshold else [
+        (min(256, count - start), apply)
+        for apply in (False, True) for start in range(0, count, 256)
+    ]
+    assert calls == expected
+
+
+@pytest.mark.parametrize("change", ["none", "signature", "hmac"])
+def test_wal_second_pass_and_commit_shrink(tmp_path, monkeypatch, wal_backend, change):
+    from pathlib import Path
+
+    key, salt = bytes(range(32)), bytes(range(16))
+    encrypted = tmp_path / "message.db"
+    encrypted.write_bytes(_encrypted_header_page(key, salt, 3)
+                          + _encrypted_page(key, salt, 2, b"B")
+                          + _encrypted_page(key, salt, 3, b"C"))
+    wal = tmp_path / "message.db-wal"
+    raw, _ = _wal_bytes([(2, 2, _encrypted_page(key, salt, 2, b"D"))])
+    wal.write_bytes(raw)
+    output = tmp_path / "plain.db"
+    output.write_bytes(b"previous publication")
+    original_open = Path.open
+
+    def open_at_replay(path, mode="r", *args, **kwargs):
+        if mode == "r+b" and path != wal and change != "none":
+            stat = wal.stat()
+            if change == "hmac":
+                wal.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+                # Keep the signature identical to exercise second-pass HMAC.
+                os.utime(wal, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            else:
+                os.utime(wal, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_at_replay)
+    assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, output) == (change == "none")
+    if change == "none":
+        assert output.stat().st_size == 8192
+        assert output.read_bytes()[4096:8112] == b"D" * 4016
+    else:
+        assert output.read_bytes() == b"previous publication"
+
+
+def test_apply_wechat_wal_committed_frame(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -849,7 +943,7 @@ def test_apply_wechat_wal_committed_frame(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"B" * 4016
 
 
-def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path):
+def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -871,7 +965,7 @@ def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"B" * 4016
 
 
-def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path):
+def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -896,7 +990,7 @@ def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"C" * 4016
 
 
-def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path):
+def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -924,7 +1018,7 @@ def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path):
     assert output.read_bytes() == original
 
 
-def test_valid_stale_wechat_index_does_not_apply_uncommitted_tail(tmp_path):
+def test_valid_stale_wechat_index_does_not_apply_uncommitted_tail(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
