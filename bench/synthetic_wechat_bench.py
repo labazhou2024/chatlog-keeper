@@ -18,6 +18,15 @@ Three tiered dataset profiles are provided:
 Aliases ``export`` (same as ``medium``) and ``shard`` (single 212.25 MB shard)
 are retained for compatibility.
 
+Pipeline runs use a fresh process and a cold reader decrypt cache. The reader
+authenticates every message shard and requests the first 500 rows of the first
+synthetic group. Stage times are exclusive: KDF includes page-one key checks,
+decrypt includes main-page authentication and output, WAL includes replay, and
+query includes SQLite reads, zstd decoding and contact decoration. The JSON
+report retains individual runs for comparisons with the same profile and seed.
+Peak RSS (MiB) includes simultaneously sampled Linux workers; shared resident
+pages count once per process and peaks shorter than a sample can be missed.
+
 Examples::
 
     # Generate reusable datasets once
@@ -27,6 +36,9 @@ Examples::
 
     # Benchmark an existing generated dataset
     python3 bench/synthetic_wechat_bench.py --phase benchmark --fixture-dir bench/datasets/small --repeat 3
+
+    # Compare cold Linux pipelines, with exclusive stage seconds and sampled tree RSS
+    python3 bench/synthetic_wechat_bench.py --phase benchmark --fixture-dir bench/datasets/small --variants snapshot_only,decrypt_with_snapshot,end_to_end_reader --json-out small.json
 
     # One-shot ephemeral generate + benchmark
     python3 bench/synthetic_wechat_bench.py --profile small --repeat 2
@@ -42,21 +54,24 @@ import multiprocessing
 import os
 import random
 import sqlite3
+import statistics
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from chatlog_keeper import wechat_db
-from chatlog_keeper.core import _wal
+from chatlog_keeper.core import _snapshot, _wal
 
 PAGE_SZ = 4096
 RESERVE = 80
@@ -69,6 +84,7 @@ SHM_SIZE = 32768
 FOUR_MIB_WAL_MB = 4_194_304 / 1e6  # 4.194304 MB (1,018 frames, exact WCDB size)
 
 VARIANTS = ("production", "hoisted", "batched", "parallel", "parallel-shards")
+PIPELINE_MODES = ("snapshot_only", "decrypt_with_snapshot", "end_to_end_reader")
 
 
 @dataclass(frozen=True)
@@ -1368,6 +1384,109 @@ def run_variant(variant, shards, output_dir: Path, enc_key: bytes, workers: int)
     }
 
 
+def run_pipeline(mode, shards, fixture_dir, manifest, output_dir, enc_key):
+    """Measure exclusive wall time at production call boundaries in a fresh process."""
+    stages = dict.fromkeys(("initialize", "kdf", "snapshot", "decrypt", "wal", "query"), 0.0)
+    active = []
+
+    @contextmanager
+    def measure(stage):
+        start = time.perf_counter()
+        active.append(stage)
+        try:
+            yield
+        finally:
+            elapsed = time.perf_counter() - start
+            stages[active.pop()] += elapsed
+            if active:
+                stages[active[-1]] -= elapsed
+
+    # Subtract nested calls so stage durations can be added. Query includes
+    # row normalization, zstd decoding and display-name resolution.
+    def timed(fn, stage):
+        def wrapper(*args, **kwargs):
+            with measure(stage):
+                return fn(*args, **kwargs)
+        return wrapper
+
+    per_shard = []
+    rows = None
+    ok = True
+    with ExitStack() as stack:
+        for name, stage in (
+            ("_decrypt_db_v4", "snapshot"),
+            ("_decrypt_db_v4_snapshot", "decrypt"),
+            ("_effective_page_key", "kdf"),
+            ("_apply_wechat_wal", "wal"),
+        ):
+            fn = getattr(wechat_db, name)
+            stack.enter_context(patch.object(wechat_db, name, timed(fn, stage)))
+
+        start = time.perf_counter()
+        if mode == "end_to_end_reader":
+            if not manifest:
+                raise ValueError("end_to_end_reader requires a generated manifest")
+            account = manifest["wxid_dir"]
+            stack.enter_context(patch.object(
+                wechat_db, "load_cached_wechat_key_for_account", lambda _: enc_key,
+            ))
+            if not any(path.name == "contact.db" for path in shards):
+                from chatlog_keeper.wechat_contacts import WeChatContactResolver
+                stack.enter_context(patch.object(WeChatContactResolver, "_contact_db_path", lambda _: None))
+            reader = wechat_db.WeChatDBReader(fixture_dir, account, allow_live_key_extract=False)
+            with measure("initialize"):
+                ok = reader.initialize() and set(reader.enc_keys) == {
+                    path for path in shards if path.name.startswith("message_")
+                }
+            if ok:
+                with measure("query"):
+                    # First synthetic group on shard zero, shared by every profile.
+                    page = reader.read_conversation_page(
+                        conversation_id="50000000@chatroom", since_ts=0, page_size=500,
+                    )
+                rows = len(page.messages)
+                ok = rows > 0
+        else:
+            for index, path in enumerate(shards):
+                shard_start = time.perf_counter()
+                if mode == "snapshot_only":
+                    with measure("snapshot"), _snapshot.snapshot_db_family(path):
+                        pass
+                else:
+                    plain = output_dir / f"plain-{index:02d}-{path.name}"
+                    if not wechat_db._decrypt_db_v4(path, enc_key, plain):
+                        ok = False
+                        break
+                per_shard.append(time.perf_counter() - shard_start)
+        elapsed = time.perf_counter() - start
+    return {
+        "variant": mode, "ok": ok, "elapsed": elapsed, "per_shard": per_shard,
+        "bytes": sum(path.stat().st_size for path in shards), "stages_seconds": stages,
+        "rows_returned": rows, "peak_rss_mb": vm_hwm_mb(),
+    }
+
+
+def _tree_rss_bytes(pid):
+    """Sum current Linux RSS for a process and its live descendants."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    pending = [pid]
+    visited = set()
+    pages = 0
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        proc = Path("/proc") / str(current)
+        try:
+            pages += int((proc / "statm").read_text().split()[1])
+            for children in (proc / "task").glob("*/children"):
+                pending.extend(map(int, children.read_text().split()))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return pages * page_size
+
+
 def timed_subprocess(
     variant: str,
     fixture_dir: Path,
@@ -1393,17 +1512,23 @@ def timed_subprocess(
     ]
     if not include_contact:
         cmd.append("--message-only")
-    completed = subprocess.run(
-        cmd,
-        env=environment,
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode != 0:
-        raise SystemExit(
-            f"{variant} subprocess failed ({completed.returncode}):\n{completed.stderr}"
-        )
-    return json.loads(completed.stdout.strip().splitlines()[-1])
+    peak = 0
+    with subprocess.Popen(
+        cmd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        while True:
+            if sys.platform == "linux":
+                peak = max(peak, _tree_rss_bytes(process.pid))
+            try:
+                stdout, stderr = process.communicate(timeout=0.01)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode:
+            raise SystemExit(f"{variant} subprocess failed ({process.returncode}):\n{stderr}\n{stdout}")
+    result = json.loads(stdout.strip().splitlines()[-1])
+    result["peak_rss_mb"] = max(result["peak_rss_mb"], peak / (1024 ** 2))
+    return result
 
 
 def _sha256_file(path: Path) -> str:
@@ -1462,6 +1587,7 @@ def _run_benchmark(
     repeat: int,
     workers: int,
     include_contact: bool,
+    json_out: Optional[Path] = None,
 ) -> int:
     shards, manifest = resolve_fixture_shards(
         fixture_dir, include_contact=include_contact
@@ -1510,6 +1636,8 @@ def _run_benchmark(
     with tempfile.TemporaryDirectory(prefix="wechat-bench-out-") as out_tmp:
         output_dir = Path(out_tmp)
         reference = None
+        baseline = None
+        reports = {}
         for variant in variants:
             runs = [
                 timed_subprocess(
@@ -1524,38 +1652,65 @@ def _run_benchmark(
             if not all(run["ok"] for run in runs):
                 print(f"{variant}: FAILED", flush=True)
                 return 1
-            digests = [
-                _sha256_file(output_dir / f"plain-{index:02d}-{shard.name}")
-                for index, shard in enumerate(shards)
-            ]
-            if reference is None:
-                reference = digests
-                sqlite_ok, sqlite_msg = _verify_decrypted_sqlite(output_dir, shards)
-                if not sqlite_ok:
-                    print(f"{variant}: SQLITE INTEGRITY FAILED ({sqlite_msg})", flush=True)
+            if variant not in ("snapshot_only", "end_to_end_reader"):
+                digests = [
+                    _sha256_file(output_dir / f"plain-{index:02d}-{shard.name}")
+                    for index, shard in enumerate(shards)
+                ]
+                if reference is None:
+                    baseline = variant
+                    reference = digests
+                    sqlite_ok, sqlite_msg = _verify_decrypted_sqlite(output_dir, shards)
+                    if not sqlite_ok:
+                        print(f"{variant}: SQLITE INTEGRITY FAILED ({sqlite_msg})", flush=True)
+                        return 1
+                elif digests != reference:
+                    print(f"{variant}: OUTPUT MISMATCH against {baseline}", flush=True)
                     return 1
-            elif digests != reference:
-                print(f"{variant}: OUTPUT MISMATCH against {variants[0]}", flush=True)
-                return 1
 
             best_run = min(runs, key=lambda run: run["elapsed"])
             best = best_run["elapsed"]
-            median = sorted(run["elapsed"] for run in runs)[len(runs) // 2]
+            median = statistics.median(run["elapsed"] for run in runs)
             rss = max(run["peak_rss_mb"] for run in runs)
-            match_label = (
-                "baseline (SQLite quick_check OK)"
-                if variant == variants[0]
-                else f"output matches {variants[0]}"
-            )
+            match_label = ""
+            if variant == baseline:
+                match_label = "baseline (SQLite quick_check OK)"
+            elif variant not in ("snapshot_only", "end_to_end_reader"):
+                match_label = f"output matches {baseline}"
+            reports[variant] = {
+                "best_seconds": best, "median_seconds": median, "peak_rss_mb": rss,
+                "runs": runs,
+            }
             print(
                 f"{variant:16s} best {best:7.3f}s  median {median:7.3f}s  "
                 f"{total_pages / best:9,.0f} pages/s  {size_mb / best:7.1f} MB/s  "
-                f"peak RSS {rss:6.1f} MB  {match_label}",
+                f"peak RSS {rss:6.1f} MiB  {match_label}",
                 flush=True,
             )
+            if "stages_seconds" in best_run:
+                detail = "  ".join(
+                    f"{stage}={seconds:.4f}s" for stage, seconds in best_run["stages_seconds"].items()
+                )
+                print(f"{'':16s} stages: {detail}")
             if best_run["per_shard"]:
                 detail = "  ".join(f"{value:.3f}s" for value in best_run["per_shard"])
                 print(f"{'':16s} per DB: {detail}", flush=True)
+    if json_out:
+        report = {
+            "schema_version": 1, "platform": sys.platform, "workers": workers,
+            "repeat": repeat, "include_contact": include_contact,
+            "profile": manifest["profile"] if manifest else "legacy",
+            "seed": manifest["seed"] if manifest else None, "main_bytes": total_bytes,
+            "shards": [path.name for path in shards],
+            "wal_bytes": sum(
+                wal.stat().st_size for path in shards
+                if (wal := path.with_name(path.name + "-wal")).is_file()
+            ),
+            "zstd_enabled": manifest.get("zstd_enabled") if manifest else None,
+            "rss_method": "parent VmHWM or maximum sampled process-tree RSS (10 ms), MiB",
+            "baseline": baseline, "results": reports,
+        }
+        json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return 0
 
 
@@ -1583,9 +1738,9 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4)
     parser.add_argument(
         "--variants",
-        help=f"Comma-separated subset of variants ({','.join(VARIANTS)}).",
+        help=f"Comma-separated subset of variants ({','.join(VARIANTS + PIPELINE_MODES)}).",
     )
-    parser.add_argument("--variant", choices=VARIANTS)
+    parser.add_argument("--variant", choices=VARIANTS + PIPELINE_MODES)
     parser.add_argument("--fixture-dir", help="Directory to write or read the synthetic dataset.")
     parser.add_argument("--out", help="Output directory (internal --phase decrypt only).")
     parser.add_argument(
@@ -1593,7 +1748,10 @@ def main() -> int:
         action="store_true",
         help="Benchmark only message_*.db shards and skip contact.db.",
     )
+    parser.add_argument("--json-out", type=Path, help="Write benchmark summaries and individual runs as JSON.")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
 
     include_contact = not args.message_only
 
@@ -1602,30 +1760,38 @@ def main() -> int:
         shards, _manifest = resolve_fixture_shards(
             fixture_dir, include_contact=include_contact
         )
-        result = run_variant(
-            args.variant,
-            shards,
-            Path(args.out),
-            bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
-            args.workers,
-        )
+        if args.variant in PIPELINE_MODES:
+            result = run_pipeline(
+                args.variant, shards, fixture_dir, _manifest, Path(args.out),
+                bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
+            )
+        else:
+            result = run_variant(
+                args.variant,
+                shards,
+                Path(args.out),
+                bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
+                args.workers,
+            )
         print(json.dumps(result))
         return 0 if result["ok"] else 1
 
     variants = (
         tuple(v.strip() for v in args.variants.split(",") if v.strip())
         if args.variants
-        else VARIANTS
+        else VARIANTS + PIPELINE_MODES
     )
     for v in variants:
-        if v not in VARIANTS:
-            raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS}")
+        if v not in VARIANTS + PIPELINE_MODES:
+            raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS + PIPELINE_MODES}")
 
     if args.phase == "benchmark":
         if not args.fixture_dir:
             raise SystemExit("--phase benchmark requires --fixture-dir")
         fixture_dir = Path(args.fixture_dir)
         manifest_path = fixture_dir / "manifest.json"
+        if not manifest_path.is_file() and not args.variants:
+            variants = VARIANTS
         if manifest_path.is_file():
             _print_manifest_summary(
                 json.loads(manifest_path.read_text(encoding="utf-8")), fixture_dir
@@ -1633,6 +1799,7 @@ def main() -> int:
         return _run_benchmark(
             fixture_dir,
             variants=variants,
+            json_out=args.json_out,
             repeat=args.repeat,
             workers=args.workers,
             include_contact=include_contact,
@@ -1693,6 +1860,7 @@ def main() -> int:
         return _run_benchmark(
             fixture_dir,
             variants=variants,
+            json_out=args.json_out,
             repeat=args.repeat,
             workers=args.workers,
             include_contact=include_contact,
@@ -1711,6 +1879,7 @@ def main() -> int:
         return _run_benchmark(
             fixture_dir,
             variants=variants,
+            json_out=args.json_out,
             repeat=args.repeat,
             workers=args.workers,
             include_contact=include_contact,

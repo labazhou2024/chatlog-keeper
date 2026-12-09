@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import hmac
 import os
@@ -24,6 +25,35 @@ def test_snapshot_copies_db_and_sidecars(tmp_path):
         assert snap.read_bytes() == b"db"
         assert snap.with_name(snap.name + "-wal").read_bytes() == b"wal"
         assert snap.with_name(snap.name + "-shm").read_bytes() == b"shm"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux FICLONE")
+@pytest.mark.parametrize("supported", [True, False])
+def test_linux_clone_and_buffered_fallback(tmp_path, monkeypatch, supported):
+    import fcntl
+
+    db = tmp_path / "message.db"
+    payload = b"snapshot" * 200_000
+    db.write_bytes(payload)
+    calls = []
+
+    def clone(dst_fd, request, src_fd):
+        calls.append(request)
+        if not supported:
+            raise OSError(errno.EOPNOTSUPP, "no reflink")
+        os.write(dst_fd, os.pread(src_fd, len(payload), 0))
+
+    monkeypatch.setattr(fcntl, "ioctl", clone)
+    if supported:
+        def unexpected_copy(*args, **kwargs):
+            pytest.fail("buffered copy after successful clone")
+        monkeypatch.setattr(_snapshot.shutil, "copyfileobj", unexpected_copy)
+    with snapshot_db_family(db) as snap:
+        assert snap.read_bytes() == payload
+        assert snap.stat().st_mtime_ns == db.stat().st_mtime_ns
+        snap.write_bytes(b"private")
+        assert db.read_bytes() == payload
+    assert calls == [getattr(fcntl, "FICLONE", 0x40049409)]
 
 
 def test_snapshot_retries_when_family_changes_during_copy(tmp_path, monkeypatch):
