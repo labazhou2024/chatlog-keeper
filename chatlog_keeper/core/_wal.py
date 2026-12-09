@@ -11,12 +11,17 @@ import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import BinaryIO, Callable, Optional
+
+from chatlog_keeper import _wechat_native
 
 _WAL_MAGIC_LITTLE_CHECKSUM = 0x377F0682
 _WAL_MAGIC_BIG_CHECKSUM = 0x377F0683
 _WAL_VERSION = 3007000
 _IGNORE_WAL_INDEX = object()
+# A batch callback authenticates complete WAL frames and, on pass two,
+# replaces each page image with plaintext in the supplied writable buffer.
+_BatchFactory = Callable[[int], Optional[Callable[[bytearray, bool], bool]]]
 
 
 class WalValidationError(OSError):
@@ -54,6 +59,11 @@ def _checksum_bytes(
 ) -> tuple[int, int]:
     if len(data) % 8:
         raise WalValidationError("WAL checksum input is not 8-byte aligned")
+    if len(data) >= 4096 and isinstance(data, bytes):
+        native = _wechat_native.backend()
+        if native is not None:
+            packed = native.wal_checksum_v1(data, len(data), big_endian, *checksum)
+            return packed >> 32, packed & 0xFFFFFFFF
     endian = ">" if big_endian else "<"
     values = struct.unpack(f"{endian}{len(data) // 4}I", data)
     s0, s1 = checksum
@@ -248,6 +258,7 @@ def apply_wal(
     *,
     shm_path: Optional[Path] = None,
     expected_page_size: Optional[int] = None,
+    batch_for_frames: Optional[_BatchFactory] = None,
 ) -> int:
     """Validate/decrypt committed frames, then atomically mutate the temp DB.
 
@@ -265,7 +276,7 @@ def apply_wal(
     if not plan.present or plan.frames_to_apply == 0:
         return 0
 
-    def iter_committed():
+    def scalar_pass(output: Optional[BinaryIO]):
         with wal_path.open("rb") as wal:
             wal.seek(32)
             for _index in range(plan.frames_to_apply):
@@ -274,31 +285,46 @@ def apply_wal(
                 if len(frame_header) != 24 or len(page) != plan.page_size:
                     raise WalValidationError("WAL changed during page recovery")
                 page_no = struct.unpack(">I", frame_header[:4])[0]
-                yield page_no, page
+                plain = decrypt_page(page, page_no)
+                if plain is None or len(plain) != plan.page_size:
+                    raise WalValidationError("SQLCipher WAL page authentication failed")
+                if output is not None:
+                    output.seek((page_no - 1) * plan.page_size)
+                    output.write(plain)
 
-    # Pass 1: SQLCipher HMAC/decrypt validation, without output mutation.
-    for page_no, page in iter_committed():
-        plain = decrypt_page(page, page_no)
-        if plain is None or len(plain) != plan.page_size:
-            raise WalValidationError("SQLCipher WAL page authentication failed")
+    batch = batch_for_frames(plan.frames_to_apply) if batch_for_frames else None
 
-    # Pass 2: deterministic application through the exact commit boundary.
-    applied = 0
+    def batch_pass(output: Optional[BinaryIO]):
+        frame_size = 24 + plan.page_size
+        remaining = plan.frames_to_apply
+        with wal_path.open("rb") as wal:
+            wal.seek(32)
+            while remaining:
+                count = min(remaining, 256)
+                buf = bytearray(count * frame_size)
+                if wal.readinto(buf) != len(buf):
+                    raise WalValidationError("WAL changed during page recovery")
+                if not batch(buf, output is not None):
+                    raise WalValidationError("SQLCipher WAL page authentication failed")
+                if output is not None:
+                    view = memoryview(buf)
+                    for offset in range(0, len(buf), frame_size):
+                        number = struct.unpack_from(">I", view, offset)[0]
+                        output.seek((number - 1) * plan.page_size)
+                        output.write(view[offset + 24:offset + frame_size])
+                remaining -= count
+
+    process = batch_pass if batch is not None else scalar_pass
+    process(None)
     with Path(output_path).open("r+b") as output:
-        for page_no, page in iter_committed():
-            plain = decrypt_page(page, page_no)
-            if plain is None or len(plain) != plan.page_size:
-                raise WalValidationError("SQLCipher WAL changed after validation")
-            output.seek((page_no - 1) * plan.page_size)
-            output.write(plain)
-            applied += 1
+        process(output)
         output.truncate(plan.commit_size * plan.page_size)
 
     stat = wal_path.stat()
     final_signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
     if final_signature != plan.file_signature:
         raise WalValidationError("WAL snapshot changed during recovery")
-    return applied
+    return plan.frames_to_apply
 
 
 def _inspect_wal_without_index(
@@ -321,6 +347,7 @@ def _apply_wal_without_index(
     decrypt_page: Callable[[bytes, int], Optional[bytes]],
     *,
     expected_page_size: Optional[int] = None,
+    batch_for_frames: Optional[_BatchFactory] = None,
 ) -> int:
     """Recover from WAL alone after a caller proves its copied index is stale.
 
@@ -338,4 +365,5 @@ def _apply_wal_without_index(
         decrypt_page,
         shm_path=_IGNORE_WAL_INDEX,  # type: ignore[arg-type]
         expected_page_size=expected_page_size,
+        batch_for_frames=batch_for_frames,
     )

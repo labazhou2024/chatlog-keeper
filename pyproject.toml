@@ -52,3 +52,7 @@ include = ["chatlog_keeper*"]
 [tool.setuptools.package-data]
 # Bundle the PowerShell debugger scripts used by `extract-key --method active`.
 chatlog_keeper = ["scripts/*.ps1", "scripts/*.c", "scripts/*.so", "scripts/*.py"]
+
+[tool.setuptools.exclude-package-data]
+# build_ext installs the host-built library into platform wheels.
+chatlog_keeper = ["scripts/libchatlog_wechat_decrypt.so"]

@@ -611,3 +611,33 @@ def test_existing_read_after_contract_remains_full_list_and_time_sorted(
             103,
         ),
     ]
+
+
+def test_linux_page_cancels_while_shards_are_decrypting(tmp_path, monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    if sys.platform != "linux":
+        pytest.skip("Linux parallel reader")
+    started, release, cancelled = Event(), Event(), Event()
+    reader = _reader(monkeypatch, tmp_path, [tmp_path / f"message_{i}.db" for i in range(2)])
+
+    def decrypt(database, key):
+        started.set()
+        assert release.wait(timeout=5)
+        return database
+
+    monkeypatch.setattr(wechat_db, "_decrypt_with_cache", decrypt)
+    with ThreadPoolExecutor(1) as pool:
+        page = pool.submit(
+            reader.read_conversation_page, conversation_id="group", since_ts=0,
+            page_size=1, cancel_requested=cancelled.is_set,
+        )
+        try:
+            assert started.wait(timeout=5)
+            cancelled.set()
+            with pytest.raises(wechat_db.WeChatMessagePageCancelled):
+                page.result(timeout=2)
+        finally:
+            release.set()

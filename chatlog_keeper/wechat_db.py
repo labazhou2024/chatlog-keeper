@@ -13,6 +13,8 @@ Storage layout (Weixin 4.x):
 """
 import ctypes
 import ctypes.wintypes as wt
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 import hashlib
 import hmac as hmac_mod
@@ -34,6 +36,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Tuple
 
+from chatlog_keeper import _wechat_native
 from chatlog_keeper.core._windows_process_memory import (
     PROCESS_ACCESS_DENIED,
     ProcessMemoryAccessDenied,
@@ -453,27 +456,23 @@ def find_msg_databases(wxid_dir: Path) -> list:
 # decrypt with the derived page key opens cleanly in sqlite3 (Msg_* tables) and
 # HMAC-SHA512(salt^0x3a, fast_kdf_iter=2) matches.
 _WECHAT_KDF_ITER = 256000
+_PAGE_KEY_CACHE_LIMIT = 128
+_PAGE_KEY_CACHE = OrderedDict()
+_PAGE_KEY_CACHE_LOCK = threading.Lock()
 
 
-def _hmac_check_pagekey(page_key: bytes, db_page1: bytes) -> bool:
-    """Standard SQLCipher-4 page-1 HMAC check given the actual 32-byte AES page key.
-    HMAC-SHA512 over page1[16:4032] + LE-u32 page number, key = PBKDF2-HMAC-SHA512(
-    page_key, salt^0x3A, fast_kdf_iter=2, 32)."""
-    PAGE_SZ = 4096
-    SALT_SZ = 16
-    try:
-        salt = db_page1[:SALT_SZ]
-        mac_salt = bytes(b ^ 0x3A for b in salt)
-        mac_key = hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
-        hm = hmac_mod.new(mac_key, db_page1[SALT_SZ: PAGE_SZ - 64], hashlib.sha512)
-        hm.update(struct.pack("<I", 1))
-        return hm.digest() == db_page1[PAGE_SZ - 64: PAGE_SZ]
-    except Exception:
-        return False
+def _wechat_mac_key(page_key: bytes, salt: bytes) -> bytes:
+    mac_salt = bytes(value ^ 0x3A for value in salt)
+    return hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
 
 
-def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
-    """Return the actual AES page key for THIS db (or None if enc_key does not fit),
+def _wechat_page_authenticated(page: bytes, mac_key: bytes, page_no: int, prefix: int) -> bool:
+    digest = hmac_mod.digest(mac_key, page[prefix:4032] + struct.pack("<I", page_no), "sha512")
+    return hmac_mod.compare_digest(digest, page[4032:4096])
+
+
+def _effective_page_keys(enc_key: bytes, db_page1: bytes) -> Optional[Tuple[bytes, bytes]]:
+    """Return the AES and MAC keys for THIS db (or None if enc_key does not fit),
     validated by the page-1 HMAC. Handles both WeChat key schemes:
       - raw-key mode (WeChat 4.0.x / older): enc_key IS the page key.
       - password mode (WeChat 4.1.10.31+): page key = PBKDF2-HMAC-SHA512(
@@ -482,15 +481,40 @@ def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
     decrypts every db (each derives its own page key)."""
     if not enc_key or len(enc_key) != 32 or not db_page1 or len(db_page1) < 4096:
         return None
-    if _hmac_check_pagekey(enc_key, db_page1):
-        return enc_key
     try:
-        derived = hashlib.pbkdf2_hmac("sha512", enc_key, db_page1[:16], _WECHAT_KDF_ITER, dklen=32)
-        if _hmac_check_pagekey(derived, db_page1):
-            return derived
+        salt = bytes(db_page1[:16])
+        mac_key = _wechat_mac_key(enc_key, salt)
+        if _wechat_page_authenticated(db_page1, mac_key, 1, 16):
+            return enc_key, mac_key
+
+        cache_key = (hashlib.sha256(enc_key).digest(), salt)
+        with _PAGE_KEY_CACHE_LOCK:
+            cache = _PAGE_KEY_CACHE
+            cached = cache.get(cache_key)
+            if cached is not None:
+                cache.move_to_end(cache_key)
+        if cached is not None:
+            mac_key = _wechat_mac_key(cached, salt)
+            return (cached, mac_key) if _wechat_page_authenticated(db_page1, mac_key, 1, 16) else None
+
+        # Derive outside the lock so independent shards can run in parallel.
+        derived = _wechat_native.derive_password(enc_key, salt)
+        mac_key = _wechat_mac_key(derived, salt)
+        if _wechat_page_authenticated(db_page1, mac_key, 1, 16):
+            with _PAGE_KEY_CACHE_LOCK:
+                if cache is _PAGE_KEY_CACHE:
+                    cache[cache_key] = derived
+                    if len(cache) > _PAGE_KEY_CACHE_LIMIT:
+                        cache.popitem(last=False)
+            return derived, mac_key
     except Exception:
         pass
     return None
+
+
+def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
+    keys = _effective_page_keys(enc_key, db_page1)
+    return keys[0] if keys else None
 
 
 def _verify_key_v4(enc_key: bytes, db_page1: bytes) -> bool:
@@ -888,10 +912,28 @@ def _decrypt_db_v4(db_path: Path, enc_key: bytes, output_path: Path) -> bool:
 
     try:
         with snapshot_db_family(db_path) as snapshot:
+            if _IS_SHARD_WORKER.get() and _wechat_native.backend() is None:
+                # Authenticate against the stable copy and reuse the parent's
+                # verified KDF result. Send the page key over a private pipe.
+                with snapshot.open("rb") as source:
+                    keys = _effective_page_keys(enc_key, source.read(4096))
+                if keys is None:
+                    return False
+                return _decrypt_in_worker(snapshot, keys[0], output_path)
             return _decrypt_db_v4_snapshot(snapshot, enc_key, output_path)
     except OSError as exc:
         logger.warning("Could not snapshot %s: %s", Path(db_path).name, exc)
         return False
+
+
+def _decrypt_in_worker(snapshot: Path, page_key: bytes, output: Path) -> bool:
+    worker = subprocess.run(
+        [sys.executable, "-m", "chatlog_keeper._wechat_shard_worker",
+         str(snapshot.resolve()), str(output.resolve())],
+        cwd=Path(__file__).resolve().parent.parent,
+        input=page_key,
+    )
+    return worker.returncode == 0
 
 
 def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) -> bool:
@@ -910,30 +952,30 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
     try:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        native = _wechat_native.backend()
         fd, temporary_name = tempfile.mkstemp(
             prefix=f".{output_path.name}.",
             suffix=".tmp",
             dir=str(output_path.parent),
         )
-        os.close(fd)
         temporary_output = Path(temporary_name)
-        # Decrypt page-by-page so peak memory stays at a single 4 KB page.
-        # Reading the whole DB into memory at once can exhaust RAM (same
-        # streaming approach as qq_db).
-        pages = 0
-        with open(db_path, "rb") as f, open(temporary_output, "wb") as out:
+        # Native code shares the file offsets with these streams.
+        buffering = 0 if native is not None else -1
+        with os.fdopen(fd, "wb", buffering=buffering) as out, open(db_path, "rb", buffering=buffering) as f:
             first = f.read(PAGE_SZ)
             if len(first) < PAGE_SZ:
                 logger.warning(f"DB too small to decrypt: {db_path.name}")
                 return False
             # Derive the actual AES page key from page-1 salt (handles 4.1.10.31 password
             # mode where enc_key is the master key needing PBKDF2-256000; raw-key for older).
-            page_key = _effective_page_key(enc_key, first)
-            if page_key is None:
+            keys = _effective_page_keys(enc_key, first)
+            if keys is None:
                 logger.warning(f"Decryption: enc_key does not fit {db_path.name} (page-1 HMAC fail)")
                 return False
             # Authenticate every main page before publishing any plaintext.
-            plain = _decrypt_wechat_page(first, page_key, first[:16], 1)
+            page_key, mac_key = keys
+            decrypt_page = _wechat_page_decryptor(page_key, mac_key)
+            plain = decrypt_page(first, 1)
             if plain is None:
                 raise OSError("page 1 authentication failed")
             # Native Linux WCDB may preallocate whole zero pages past the
@@ -948,39 +990,24 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                 and plain[24:28] == plain[92:96]
                 else None
             )
-            out.write(plain)
-            pages = 1
-            padding_pages = 0
-            while True:
-                page = f.read(PAGE_SZ)
-                if not page:
-                    break
-                if len(page) != PAGE_SZ:
-                    raise OSError("encrypted DB has a truncated trailing page")
-                page_no = pages + padding_pages + 1
-                if logical_pages is not None and page_no > logical_pages:
-                    if any(page):
-                        raise OSError("nonzero data beyond authenticated database size")
-                    padding_pages += 1
-                    continue
-                plain = _decrypt_wechat_page(
-                    page,
-                    page_key,
-                    first[:16],
-                    page_no,
+            if out.write(plain) != PAGE_SZ:
+                raise OSError("short write of database header")
+            if native is not None:
+                pages = native.wechat_stream_v1(
+                    f.fileno(), out.fileno(), bytes(page_key), mac_key, logical_pages or 0,
                 )
-                if plain is None:
-                    raise OSError(f"page {page_no} authentication failed")
-                out.write(plain)
-                pages += 1
-            if logical_pages is not None and pages < logical_pages:
-                raise OSError("encrypted DB is shorter than authenticated database size")
+                if pages < 1:
+                    raise OSError("native main database authentication or I/O failed")
+            else:
+                pages = _decrypt_python_tail(f, out, decrypt_page, logical_pages)
 
         wal_frames = _apply_wechat_wal(
             db_path.with_name(db_path.name + "-wal"),
             page_key,
             first[:16],
             temporary_output,
+            decrypt_page=decrypt_page,
+            mac_key=mac_key,
         )
         os.replace(temporary_output, output_path)
         temporary_output = None
@@ -1002,6 +1029,32 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                 pass
 
 
+def _decrypt_python_tail(source, output, decrypt_page, logical_pages):
+    """Process pages following the authenticated first page."""
+    pages = 1
+    padding_pages = 0
+    while True:
+        page = source.read(4096)
+        if not page:
+            break
+        if len(page) != 4096:
+            raise OSError("encrypted DB has a truncated trailing page")
+        page_no = pages + padding_pages + 1
+        if logical_pages is not None and page_no > logical_pages:
+            if any(page):
+                raise OSError("nonzero data beyond authenticated database size")
+            padding_pages += 1
+            continue
+        plain = decrypt_page(page, page_no)
+        if plain is None:
+            raise OSError(f"page {page_no} authentication failed")
+        output.write(plain)
+        pages += 1
+    if logical_pages is not None and pages < logical_pages:
+        raise OSError("encrypted DB is shorter than authenticated database size")
+    return pages
+
+
 def _decrypt_wechat_page(
     page: bytes,
     page_key: bytes,
@@ -1009,31 +1062,32 @@ def _decrypt_wechat_page(
     page_no: int,
 ) -> Optional[bytes]:
     """HMAC-verify and decrypt one SQLCipher-4 main/WAL page image."""
+    if len(page) != 4096 or page_no <= 0:
+        return None
+    try:
+        return _wechat_page_decryptor(page_key, _wechat_mac_key(page_key, salt))(page, page_no)
+    except ImportError:
+        return None
+
+
+def _wechat_page_decryptor(page_key: bytes, mac_key: bytes) -> Callable[[bytes, int], Optional[bytes]]:
     try:
         from Crypto.Cipher import AES
     except ImportError:
-        try:
-            from Cryptodome.Cipher import AES
-        except ImportError:
+        from Cryptodome.Cipher import AES
+
+    def decrypt_page(page: bytes, page_no: int) -> Optional[bytes]:
+        if len(page) != 4096 or page_no <= 0:
             return None
-    page_size = 4096
-    reserve = 80
-    if len(page) != page_size or page_no <= 0:
-        return None
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
-    prefix = 16 if page_no == 1 else 0
-    hm = hmac_mod.new(mac_key, page[prefix: page_size - 64], hashlib.sha512)
-    hm.update(struct.pack("<I", page_no))
-    if not hmac_mod.compare_digest(hm.digest(), page[page_size - 64:]):
-        return None
-    iv = page[page_size - reserve: page_size - 64]
-    body = AES.new(page_key, AES.MODE_CBC, iv).decrypt(
-        page[prefix: page_size - reserve]
-    )
-    if page_no == 1:
-        return b"SQLite format 3\x00" + body + page[page_size - reserve:]
-    return body + page[page_size - reserve:]
+        prefix = 16 if page_no == 1 else 0
+        if not _wechat_page_authenticated(page, mac_key, page_no, prefix):
+            return None
+        body = AES.new(page_key, AES.MODE_CBC, page[4016:4032]).decrypt(page[prefix:4016])
+        if page_no == 1:
+            return b"SQLite format 3\x00" + body + page[4016:]
+        return body + page[4016:]
+
+    return decrypt_page
 
 
 def _decrypt_wal_page(page: bytes, page_key: bytes, salt: bytes, page_no: int) -> Optional[bytes]:
@@ -1046,6 +1100,9 @@ def _apply_wechat_wal(
     page_key: bytes,
     salt: bytes,
     output_path: Path,
+    *,
+    mac_key: Optional[bytes] = None,
+    decrypt_page: Optional[Callable[[bytes, int], Optional[bytes]]] = None,
 ) -> int:
     """Apply authenticated frames, rebuilding only a stale copied WAL index.
 
@@ -1063,9 +1120,17 @@ def _apply_wechat_wal(
         if wal_path.name.endswith("-wal")
         else wal_path.name + "-shm"
     )
-    decrypt_page = lambda page, page_no: _decrypt_wal_page(
-        page, page_key, salt, page_no
-    )
+    if decrypt_page is None:
+        if mac_key is None:
+            mac_key = _wechat_mac_key(page_key, salt)
+        decrypt_page = _wechat_page_decryptor(page_key, mac_key)
+
+    def batch_for_frames(count):
+        # A caller supplying a custom page oracle alone retains scalar replay.
+        if mac_key is not None:
+            return _wechat_native.wal_batch_decryptor(count, page_key, mac_key)
+        return None
+
     try:
         indexed_plan = _wal.inspect_wal(
             wal_path,
@@ -1078,6 +1143,7 @@ def _apply_wechat_wal(
             output_path,
             decrypt_page,
             expected_page_size=4096,
+            batch_for_frames=batch_for_frames,
         )
 
     # A checksummed SHM header can still lag a newer complete WAL commit (for
@@ -1099,6 +1165,7 @@ def _apply_wechat_wal(
                 output_path,
                 decrypt_page,
                 expected_page_size=4096,
+                batch_for_frames=batch_for_frames,
             )
 
     return _wal.apply_wal(
@@ -1107,6 +1174,7 @@ def _apply_wechat_wal(
         decrypt_page,
         shm_path=shm_path,
         expected_page_size=4096,
+        batch_for_frames=batch_for_frames,
     )
 
 
@@ -2315,6 +2383,9 @@ class _PendingDecryptDelete:
 _DECRYPT_CACHE: dict[Path, _DecryptCacheEntry] = {}
 _DECRYPT_PENDING_DELETES: dict[Path, _PendingDecryptDelete] = {}
 _DECRYPT_CACHE_LOCK = threading.Lock()
+_DECRYPT_CONDITION = threading.Condition(_DECRYPT_CACHE_LOCK)
+_DECRYPT_IN_FLIGHT: dict[Path, tuple] = {}
+_DECRYPT_DELETING: set[Path] = set()
 _DECRYPT_SCAVENGE_DONE = False
 
 
@@ -2491,10 +2562,21 @@ def _retry_pending_decrypt_delete(path: Path, expected_generation: object) -> No
         pending = _DECRYPT_PENDING_DELETES.get(path)
         if pending is None or pending.generation is not expected_generation:
             return
-        if _remove_decrypted_cache_file(path, pending.private_dir):
-            _DECRYPT_PENDING_DELETES.pop(path, None)
-            return
-        _queue_pending_decrypt_delete_locked(path, pending.private_dir)
+        del _DECRYPT_PENDING_DELETES[path]
+        _DECRYPT_DELETING.add(path)
+    _finish_timer_delete(path, pending.private_dir)
+
+
+def _finish_timer_delete(path: Path, private_dir: Path) -> None:
+    removed = False
+    try:
+        removed = _remove_decrypted_cache_file(path, private_dir)
+    finally:
+        with _DECRYPT_CONDITION:
+            if not removed:
+                _queue_pending_decrypt_delete_locked(path, private_dir)
+            _DECRYPT_DELETING.remove(path)
+            _DECRYPT_CONDITION.notify_all()
 
 
 def _normalized_decrypt_ttl(ttl: float) -> float:
@@ -2533,8 +2615,8 @@ def _expire_decrypt_cache(
             timer.start()
             return
         _DECRYPT_CACHE.pop(db_path, None)
-        if not _remove_decrypted_cache_file(cached.path, cached.private_dir):
-            _queue_pending_decrypt_delete_locked(cached.path, cached.private_dir)
+        _DECRYPT_DELETING.add(cached.path)
+    _finish_timer_delete(cached.path, cached.private_dir)
 
 
 def _refresh_decrypt_expiry(
@@ -2585,105 +2667,137 @@ def _decrypt_with_cache(
 ) -> Optional[Path]:
     """Decrypt a DB family to one private, idle-expiring plaintext snapshot."""
     db_path = Path(db_path)
-    with _DECRYPT_CACHE_LOCK:
+    while True:
         fingerprint = _db_family_fingerprint(db_path)
         if fingerprint is None:
             return None
-        now = _time.monotonic()
+        with _DECRYPT_CONDITION:
+            flight = _DECRYPT_IN_FLIGHT.get(db_path)
+            if flight is None:
+                pending = Future()
+                _DECRYPT_IN_FLIGHT[db_path] = (fingerprint, enc_key, pending)
+                break
+        previous_fingerprint, previous_key, pending = flight
+        if pending.result() is None and (previous_fingerprint, previous_key) == (fingerprint, enc_key):
+            return None
+        # Recheck the family and refresh the idle deadline on a shared hit.
+    try:
+        result = _lookup_or_decrypt(db_path, enc_key, fingerprint, ttl)
+        pending.set_result(result)
+        return result
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _DECRYPT_CONDITION:
+            del _DECRYPT_IN_FLIGHT[db_path]
+            _DECRYPT_CONDITION.notify_all()
+
+
+def _lookup_or_decrypt(db_path, enc_key, fingerprint, ttl):
+    with _DECRYPT_CACHE_LOCK:
         cached = _DECRYPT_CACHE.get(db_path)
-        if cached is not None:
-            if (
-                cached.fingerprint == fingerprint
-                and now < cached.deadline
-                and _private_decrypt_file_is_safe(cached.path, cached.private_dir)
-            ):
-                age = now - cached.last_access
-                cached = _refresh_decrypt_expiry(
-                    db_path,
-                    cached,
-                    ttl=ttl,
-                    now=now,
-                )
-                _emit_decrypt_trace(
-                    "decrypt_cache_hit",
-                    {"db": db_path.name, "age_sec": round(age, 2)},
-                )
-                return cached.path
-            if cached.timer is not None:
-                cached.timer.cancel()
-            _DECRYPT_CACHE.pop(db_path, None)
-            if not _remove_decrypted_cache_file(cached.path, cached.private_dir):
-                _queue_pending_decrypt_delete_locked(
-                    cached.path,
-                    cached.private_dir,
-                )
-
-        private_dir = Path(tempfile.mkdtemp(prefix="chatlog_decrypted_"))
-        try:
-            from chatlog_keeper.core._secrets import _prepare_secret_parent
-
-            _prepare_secret_parent(private_dir)
-            if not _write_decrypt_owner_marker(private_dir):
-                raise PermissionError("could not publish decrypt-cache owner marker")
-        except (OSError, ValueError):
-            try:
-                private_dir.rmdir()
-            except OSError:
-                pass
-            return None
-        tmp_path = private_dir / f"plain-{secrets.token_hex(16)}.db"
-        if not _decrypt_db_v4(db_path, enc_key, tmp_path):
-            if not _remove_decrypted_cache_file(tmp_path, private_dir):
-                _queue_pending_decrypt_delete_locked(tmp_path, private_dir)
-            _emit_decrypt_trace(
-                "decrypt_cache_miss",
-                {"db": db_path.name, "result": "decrypt_failed"},
-            )
-            return None
-
-        try:
-            if os.name == "nt":
-                from chatlog_keeper.core._secrets import (
-                    _windows_acl_is_private,
-                    _windows_apply_private_acl,
-                )
-
-                if not _windows_apply_private_acl(tmp_path, directory=False):
-                    raise PermissionError("could not restrict decrypted cache ACL")
-                if not _windows_acl_is_private(tmp_path):
-                    raise PermissionError("decrypted cache ACL verification failed")
-            else:
-                os.chmod(tmp_path, 0o600, follow_symlinks=False)
-        except OSError:
-            if not _remove_decrypted_cache_file(tmp_path, private_dir):
-                _queue_pending_decrypt_delete_locked(tmp_path, private_dir)
-            return None
-        if not _private_decrypt_file_is_safe(tmp_path, private_dir):
-            if not _remove_decrypted_cache_file(tmp_path, private_dir):
-                _queue_pending_decrypt_delete_locked(tmp_path, private_dir)
-            return None
-
-        published_at = _time.monotonic()
-        entry = _DecryptCacheEntry(
-            path=tmp_path,
-            fingerprint=fingerprint,
-            last_access=published_at,
-            deadline=published_at,
-            timer=None,
-            private_dir=private_dir,
-            generation=object(),
+    if cached is not None:
+        safe = cached.fingerprint == fingerprint and _private_decrypt_file_is_safe(
+            cached.path, cached.private_dir
         )
+        with _DECRYPT_CACHE_LOCK:
+            now = _time.monotonic()
+            # Expiry can detach this generation during the permission check.
+            attached = _DECRYPT_CACHE.get(db_path) is cached
+            hit = attached and safe and now < cached.deadline
+            if hit:
+                _refresh_decrypt_expiry(db_path, cached, ttl=ttl, now=now)
+            elif attached:
+                cached.timer.cancel()
+                del _DECRYPT_CACHE[db_path]
+        if hit:
+            _emit_decrypt_trace(
+                "decrypt_cache_hit",
+                {"db": db_path.name, "age_sec": round(now - cached.last_access, 2)},
+            )
+            return cached.path
+        if attached:
+            _discard_decrypted_file(cached.path, cached.private_dir)
+    return _decrypt_cache_miss(db_path, enc_key, fingerprint, ttl)
+
+
+def _discard_decrypted_file(path: Path, directory: Path) -> None:
+    if not _remove_decrypted_cache_file(path, directory):
+        with _DECRYPT_CACHE_LOCK:
+            _queue_pending_decrypt_delete_locked(path, directory)
+
+
+def _decrypt_cache_miss(db_path, enc_key, fingerprint, ttl):
+    private_dir = Path(tempfile.mkdtemp(prefix="chatlog_decrypted_"))
+    try:
+        from chatlog_keeper.core._secrets import _prepare_secret_parent
+
+        _prepare_secret_parent(private_dir)
+        if not _write_decrypt_owner_marker(private_dir):
+            raise PermissionError("could not publish decrypt-cache owner marker")
+    except (OSError, ValueError):
+        try:
+            private_dir.rmdir()
+        except OSError:
+            pass
+        return None
+    tmp_path = private_dir / f"plain-{secrets.token_hex(16)}.db"
+    try:
+        decrypted = _decrypt_db_v4(db_path, enc_key, tmp_path)
+    except BaseException:
+        _discard_decrypted_file(tmp_path, private_dir)
+        raise
+    if not decrypted:
+        _discard_decrypted_file(tmp_path, private_dir)
+        _emit_decrypt_trace(
+            "decrypt_cache_miss",
+            {"db": db_path.name, "result": "decrypt_failed"},
+        )
+        return None
+
+    try:
+        if os.name == "nt":
+            from chatlog_keeper.core._secrets import (
+                _windows_acl_is_private,
+                _windows_apply_private_acl,
+            )
+
+            if not _windows_apply_private_acl(tmp_path, directory=False):
+                raise PermissionError("could not restrict decrypted cache ACL")
+            if not _windows_acl_is_private(tmp_path):
+                raise PermissionError("decrypted cache ACL verification failed")
+        else:
+            os.chmod(tmp_path, 0o600, follow_symlinks=False)
+    except OSError:
+        _discard_decrypted_file(tmp_path, private_dir)
+        return None
+    if not _private_decrypt_file_is_safe(tmp_path, private_dir):
+        _discard_decrypted_file(tmp_path, private_dir)
+        return None
+
+    published_at = _time.monotonic()
+    entry = _DecryptCacheEntry(
+        path=tmp_path,
+        fingerprint=fingerprint,
+        last_access=published_at,
+        deadline=published_at,
+        timer=None,
+        private_dir=private_dir,
+        generation=object(),
+    )
+    with _DECRYPT_CACHE_LOCK:
         entry = _refresh_decrypt_expiry(
             db_path,
             entry,
             ttl=ttl,
             now=published_at,
         )
-        _emit_decrypt_trace(
-            "decrypt_cache_miss",
-            {"db": db_path.name, "result": "decrypted_fresh"},
-        )
-        return entry.path
+    _emit_decrypt_trace(
+        "decrypt_cache_miss",
+        {"db": db_path.name, "result": "decrypted_fresh"},
+    )
+    return entry.path
 
 
 def _process_is_alive(pid: int) -> bool:
@@ -2768,8 +2882,14 @@ def _scavenge_decrypt_cache(
 
 
 def _decrypt_cache_clear(*, retry_failed: bool = True):
-    """Cancel timers and retain failed deletions for retry/startup scavenging."""
-    with _DECRYPT_CACHE_LOCK:
+    """Clear derived keys, cancel timers and retain failed deletions for retry."""
+    global _PAGE_KEY_CACHE
+    with _DECRYPT_CONDITION:
+        _DECRYPT_CONDITION.wait_for(lambda: not _DECRYPT_IN_FLIGHT and not _DECRYPT_DELETING)
+        with _PAGE_KEY_CACHE_LOCK:
+            _PAGE_KEY_CACHE.clear()
+            # In-flight derivations must not repopulate the cache after a clear.
+            _PAGE_KEY_CACHE = OrderedDict()
         entries = list(_DECRYPT_CACHE.values())
         pending_entries = list(_DECRYPT_PENDING_DELETES.items())
         _DECRYPT_CACHE.clear()
@@ -2916,6 +3036,51 @@ def query_messages_by_date(db_path: Path, target_date: date, enc_key: bytes = No
 
 # ─── High-level reader ────────────────────────────────────────────────────────
 
+_IS_SHARD_WORKER = ContextVar("wechat_shard_worker", default=False)
+
+
+def _run_shard(function, shard):
+    token = _IS_SHARD_WORKER.set(True)
+    try:
+        return function(shard)
+    finally:
+        _IS_SHARD_WORKER.reset(token)
+
+
+def _map_wechat_shards(function, shards, cancel_requested=None):
+    """Yield in input order, with a bounded window on the shared executor."""
+    if sys.platform != "linux" or (len(shards) < 2 and cancel_requested is None):
+        for shard in shards:
+            _raise_if_wechat_page_cancelled(cancel_requested)
+            yield function(shard)
+        return
+
+    pending = []
+    items = iter(shards)
+    try:
+        for _ in range(min(_SHARD_WORKERS, len(shards))):
+            pending.append(_SHARD_POOL.submit(_run_shard, function, next(items)))
+        while pending:
+            future = pending[0]
+            if cancel_requested is not None:
+                while not future.done():
+                    _raise_if_wechat_page_cancelled(cancel_requested)
+                    wait((future,), timeout=0.05)
+            _raise_if_wechat_page_cancelled(cancel_requested)
+            yield future.result()
+            pending.pop(0)
+            for shard in items:
+                pending.append(_SHARD_POOL.submit(_run_shard, function, shard))
+                break
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+_SHARD_WORKERS = min(8, os.cpu_count() or 1)
+_SHARD_POOL = ThreadPoolExecutor(max_workers=_SHARD_WORKERS, thread_name_prefix="wechat-shard")
+
+
 class WeChatDBReader:
     """
     High-level interface for reading Weixin 4.x messages by date.
@@ -3003,11 +3168,17 @@ class WeChatDBReader:
         # salt (see _effective_page_key).
         cached = load_cached_wechat_key_for_account(self.account_id)
         if cached and len(cached) == 32:
-            for db in db_files:
+            def verifies(db: Path) -> bool:
                 page1 = _read_stable_page1(db)
-                if not page1:
-                    continue
-                if _verify_key_v4(cached, page1):
+                return bool(page1 and _verify_key_v4(cached, page1))
+
+            if sys.platform.startswith("linux") and len(db_files) > 1:
+                with ThreadPoolExecutor(max_workers=min(8, len(db_files))) as pool:
+                    verified = list(pool.map(verifies, db_files))
+            else:
+                verified = map(verifies, db_files)
+            for db, valid in zip(db_files, verified):
+                if valid:
                     self.enc_keys[db] = cached
             if self.enc_keys:
                 logger.info(f"{len(self.enc_keys)}/{len(db_files)} WeChat DB(s) "
@@ -3171,16 +3342,16 @@ class WeChatDBReader:
             logger.warning("No message databases found for the selected WeChat account")
             return []
 
-        all_messages = []
-        for db_file in db_files:
-            # Per-DB key (2026-04-30 fix): each DB has unique key
+        def query(db_file):
             db_key = self.enc_keys.get(db_file)
             if db_key is None:
                 logger.warning(f"Skipping {db_file.name}: no enc_key in self.enc_keys")
-                continue
-            logger.info("Querying %s with a verified cached key", db_file.name)
-            msgs = query_messages_by_date(db_file, target_date, db_key)
-            all_messages.extend(msgs)
+                return []
+            return query_messages_by_date(db_file, target_date, db_key)
+
+        all_messages = []
+        for messages in _map_wechat_shards(query, db_files):
+            all_messages.extend(messages)
 
         all_messages.sort(key=lambda m: m.timestamp)
         # decorate with display names so consumers see human-readable sender/chat
@@ -3274,9 +3445,12 @@ class WeChatDBReader:
         _raise_if_wechat_page_cancelled(cancel_requested)
         candidates = []
         query_limit = requested_page_size + 1
-        for shard_id, database, key in readable_shards:
-            _raise_if_wechat_page_cancelled(cancel_requested)
-            decrypted = _decrypt_with_cache(database, key)
+
+        def decrypt(shard):
+            shard_id, database, key = shard
+            return shard_id, _decrypt_with_cache(database, key)
+
+        for shard_id, decrypted in _map_wechat_shards(decrypt, readable_shards, cancel_requested):
             if decrypted is None:
                 raise RuntimeError(
                     "A readable WeChat message database could not be decrypted"
@@ -3369,13 +3543,16 @@ class WeChatDBReader:
             return []
 
         db_files = find_msg_databases(self.wxid_dir)
-        all_messages = []
-        for db_file in db_files:
+
+        def query(db_file):
             db_key = self.enc_keys.get(db_file)
             if db_key is None:
-                continue
-            msgs = _query_messages_since(db_file, since_ts, db_key, chat_name=chat_name, until_ts=until_ts)
-            all_messages.extend(msgs)
+                return []
+            return _query_messages_since(db_file, since_ts, db_key, chat_name=chat_name, until_ts=until_ts)
+
+        all_messages = []
+        for messages in _map_wechat_shards(query, db_files):
+            all_messages.extend(messages)
 
         all_messages.sort(key=lambda m: m.timestamp)
         # decorate so the live watcher emits human-readable names
@@ -3411,17 +3588,15 @@ class WeChatDBReader:
             account_id = " ".join(str(self.account_id or "").split()).strip()
             self.account_label = f"微信号：{account_id}" if account_id else "微信账号"
 
-        counts: dict = {}
-        metadata_read = False
-        for db_file in find_msg_databases(self.wxid_dir):
+        def query(db_file):
             db_key = self.enc_keys.get(db_file)
             if db_key is None:
-                continue
-            db_counts = _conversation_counts(
-                db_file,
-                db_key,
-                candidate_ids=displays,
-            )
+                return None
+            return _conversation_counts(db_file, db_key, candidate_ids=displays)
+
+        counts: dict = {}
+        metadata_read = False
+        for db_counts in _map_wechat_shards(query, find_msg_databases(self.wxid_dir)):
             if db_counts is None:
                 continue
             metadata_read = True

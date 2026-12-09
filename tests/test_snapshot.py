@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import hmac
 import os
@@ -6,6 +7,7 @@ import struct
 import sys
 import time
 from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
 from Crypto.Cipher import AES
@@ -24,6 +26,35 @@ def test_snapshot_copies_db_and_sidecars(tmp_path):
         assert snap.read_bytes() == b"db"
         assert snap.with_name(snap.name + "-wal").read_bytes() == b"wal"
         assert snap.with_name(snap.name + "-shm").read_bytes() == b"shm"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux FICLONE")
+@pytest.mark.parametrize("supported", [True, False])
+def test_linux_clone_and_buffered_fallback(tmp_path, monkeypatch, supported):
+    import fcntl
+
+    db = tmp_path / "message.db"
+    payload = b"snapshot" * 200_000
+    db.write_bytes(payload)
+    calls = []
+
+    def clone(dst_fd, request, src_fd):
+        calls.append(request)
+        if not supported:
+            raise OSError(errno.EOPNOTSUPP, "no reflink")
+        os.write(dst_fd, os.pread(src_fd, len(payload), 0))
+
+    monkeypatch.setattr(fcntl, "ioctl", clone)
+    if supported:
+        def unexpected_copy(*args, **kwargs):
+            pytest.fail("buffered copy after successful clone")
+        monkeypatch.setattr(_snapshot.shutil, "copyfileobj", unexpected_copy)
+    with snapshot_db_family(db) as snap:
+        assert snap.read_bytes() == payload
+        assert snap.stat().st_mtime_ns == db.stat().st_mtime_ns
+        snap.write_bytes(b"private")
+        assert db.read_bytes() == payload
+    assert calls == [getattr(fcntl, "FICLONE", 0x40049409)]
 
 
 def test_snapshot_retries_when_family_changes_during_copy(tmp_path, monkeypatch):
@@ -241,6 +272,78 @@ def _encrypted_header_page(page_key, salt, page_count, *, version_valid=7):
     return _encrypted_page(page_key, salt, 1, bytes(plain[16:]))
 
 
+def test_wechat_unloadable_library_uses_python(tmp_path, monkeypatch):
+    native = wechat_db._wechat_native
+    native.backend.cache_clear()
+    try:
+        def broken_library(path):
+            raise OSError("incompatible library")
+
+        monkeypatch.setattr(native.ctypes, "CDLL", broken_library)
+        key = bytes(range(32))
+        encrypted = tmp_path / "message.db"
+        encrypted.write_bytes(_encrypted_header_page(key, bytes(range(16)), 1))
+        assert native.backend() is None
+        assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, tmp_path / "plain.db")
+    finally:
+        native.backend.cache_clear()
+
+
+def test_wechat_initialize_and_snapshot_share_verified_page_keys(tmp_path, monkeypatch):
+    directory = tmp_path / "wxid_test" / "db_storage" / "message"
+    directory.mkdir(parents=True)
+    password = os.urandom(32)
+    salts = [os.urandom(16), os.urandom(16)]
+    for i, salt in enumerate(salts):
+        page_key = hashlib.pbkdf2_hmac("sha512", password, salt, 256000, dklen=32)
+        (directory / f"message_{i}.db").write_bytes(_encrypted_header_page(page_key, salt, 1))
+
+    derivations = []
+    derive = wechat_db._wechat_native.derive_password
+
+    def count_kdf(key, salt):
+        derivations.append(salt)
+        return derive(key, salt)
+
+    monkeypatch.setattr(wechat_db._wechat_native, "derive_password", count_kdf)
+    monkeypatch.setattr(wechat_db, "load_cached_wechat_key_for_account", lambda _: password)
+    reader = wechat_db.WeChatDBReader(tmp_path, allow_live_key_extract=False)
+    assert reader.initialize()
+    assert len(reader.enc_keys) == 2
+    output = tmp_path / "decrypted.db"
+    for db, key in reader.enc_keys.items():
+        assert wechat_db._decrypt_db_v4_snapshot(db, key, output)
+    assert sorted(derivations) == sorted(salts)
+
+    db = directory / "message_0.db"
+    original = db.read_bytes()
+    corrupt = bytearray(original)
+    corrupt[-1] ^= 1
+    db.write_bytes(corrupt)
+    output.unlink()
+    assert not wechat_db._decrypt_db_v4_snapshot(db, password, output)
+    assert not output.exists()
+    assert len(derivations) == 2
+
+    db.write_bytes(original)
+    assert not wechat_db._decrypt_db_v4_snapshot(db, os.urandom(32), output)
+    assert not output.exists()
+    assert len(derivations) == 3
+
+    wechat_db._decrypt_cache_clear()
+    assert wechat_db._verify_key_v4(password, original)
+    assert len(derivations) == 4
+
+
+@pytest.mark.parametrize("big_endian", [False, True])
+def test_wal_frame_checksum_matches_python(big_endian, monkeypatch):
+    data = bytes(range(256)) * 16 + b"12345678"
+    seed = (0xFFFFFFFE, 0xFFFFFFFF)
+    actual = _wal._checksum_bytes(data, seed, big_endian=big_endian)
+    monkeypatch.setattr(wechat_db._wechat_native, "backend", lambda: None)
+    assert actual == _wal._checksum_bytes(data, seed, big_endian=big_endian)
+
+
 def _wal_bytes(frames, *, salt1=0x11223344, salt2=0x55667788):
     magic = 0x377F0682
     header_24 = struct.pack(
@@ -398,7 +501,7 @@ def test_wechat_preallocation_never_masks_invalid_pages(
 
 
 @pytest.mark.parametrize("corrupt_wal", [False, True])
-def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corrupt_wal):
+def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corrupt_wal, monkeypatch):
     key = bytes(range(32))
     salt = bytes(range(16))
     encrypted = tmp_path / "message.db"
@@ -415,7 +518,10 @@ def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corru
     ])[0])
     output = tmp_path / "plain.db"
 
+    derive_mac_key = Mock(wraps=wechat_db._wechat_mac_key)
+    monkeypatch.setattr(wechat_db, "_wechat_mac_key", derive_mac_key)
     assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, output) is not corrupt_wal
+    derive_mac_key.assert_called_once_with(key, salt)
     if corrupt_wal:
         assert not output.exists()
     else:
@@ -448,6 +554,31 @@ def test_wechat_main_db_rejects_page_two_tampering_without_mutating_output(
 
     assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
     assert output.read_bytes() == original
+    assert list(tmp_path.glob(".plain.db.*.tmp")) == []
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_wechat_rejects_corruption_after_first_native_batch(tmp_path, pipeline):
+    key = bytes(range(32))
+    salt = bytes(range(16))
+    encrypted = tmp_path / "message.db"
+    with encrypted.open("wb") as stream:
+        stream.write(_encrypted_header_page(key, salt, 1026))
+        for number in range(2, 1026):
+            stream.write(_encrypted_page(key, salt, number, b"B"))
+        stream.write(_encrypted_page(key, salt, 1025, b"B"))  # replay in slot 1026
+    output = tmp_path / "plain.db"
+    output.write_bytes(b"previous snapshot")
+
+    if pipeline:
+        if not hasattr(wechat_db._wechat_native.backend(), "wechat_stream_pipe_v1"):
+            pytest.skip("requires native bench feature")
+        from bench.wechat_costs import pipe_enabled
+        with pipe_enabled():
+            assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
+    else:
+        assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
+    assert output.read_bytes() == b"previous snapshot"
     assert list(tmp_path.glob(".plain.db.*.tmp")) == []
 
 
@@ -714,7 +845,93 @@ def test_wechat_startup_scavenger_removes_dead_owner_but_skips_live_owner(
     assert wechat_db._remove_decrypted_cache_file(live_plaintext, live_dir)
 
 
-def test_apply_wechat_wal_committed_frame(tmp_path):
+@pytest.fixture(params=["default", "batch"])
+def wal_backend(request, monkeypatch):
+    if request.param == "batch":
+        if not hasattr(wechat_db._wechat_native.backend(), "wechat_wal_batch_v1"):
+            pytest.skip("requires native WAL batch ABI")
+        monkeypatch.setattr(wechat_db._wechat_native, "WAL_BATCH_MIN_FRAMES", 1)
+
+
+def test_wal_batch_dispatch_uses_commit_boundary_and_optional_abi(monkeypatch):
+    native = wechat_db._wechat_native
+    threshold = native.WAL_BATCH_MIN_FRAMES
+    key = bytes(32)
+    lib = Mock()
+    monkeypatch.setattr(native, "backend", lambda: lib)
+    assert native.wal_batch_decryptor(threshold - 1, key, key) is None
+    assert callable(native.wal_batch_decryptor(threshold, key, key))
+    monkeypatch.setattr(native, "backend", lambda: object())
+    assert native.wal_batch_decryptor(threshold, key, key) is None
+
+
+@pytest.mark.parametrize("below_threshold", [True, False])
+def test_default_batch_replay_counts_only_committed_frames(tmp_path, monkeypatch, below_threshold):
+    native = wechat_db._wechat_native
+    lib = native.backend()
+    if not hasattr(lib, "wechat_wal_batch_v1"):
+        pytest.skip("requires native WAL batch ABI")
+
+    key, salt = bytes(range(32)), bytes(range(16))
+    page = _encrypted_page(key, salt, 2, b"B")
+    last = _encrypted_page(key, salt, 2, b"C")
+    count = native.WAL_BATCH_MIN_FRAMES - int(below_threshold)
+    frames = [(2, 0, page)] * (count - 1) + [(2, 2, last), (2, 0, page)]
+    wal = tmp_path / "message.db-wal"
+    wal.write_bytes(_wal_bytes(frames)[0])
+    output = tmp_path / "plain.db"
+    output.write_bytes(bytes(3 * 4096))
+
+    batch = Mock(wraps=lib.wechat_wal_batch_v1)
+    monkeypatch.setattr(lib, "wechat_wal_batch_v1", batch)
+    assert wechat_db._apply_wechat_wal(wal, key, salt, output) == count
+    assert output.stat().st_size == 8192
+    assert output.read_bytes()[4096:8112] == b"C" * 4016
+    calls = [(call.args[1], call.args[-1]) for call in batch.call_args_list]
+    expected = [] if below_threshold else [
+        (min(256, count - start), apply)
+        for apply in (False, True) for start in range(0, count, 256)
+    ]
+    assert calls == expected
+
+
+@pytest.mark.parametrize("change", ["none", "signature", "hmac"])
+def test_wal_second_pass_and_commit_shrink(tmp_path, monkeypatch, wal_backend, change):
+    from pathlib import Path
+
+    key, salt = bytes(range(32)), bytes(range(16))
+    encrypted = tmp_path / "message.db"
+    encrypted.write_bytes(_encrypted_header_page(key, salt, 3)
+                          + _encrypted_page(key, salt, 2, b"B")
+                          + _encrypted_page(key, salt, 3, b"C"))
+    wal = tmp_path / "message.db-wal"
+    raw, _ = _wal_bytes([(2, 2, _encrypted_page(key, salt, 2, b"D"))])
+    wal.write_bytes(raw)
+    output = tmp_path / "plain.db"
+    output.write_bytes(b"previous publication")
+    original_open = Path.open
+
+    def open_at_replay(path, mode="r", *args, **kwargs):
+        if mode == "r+b" and path != wal and change != "none":
+            stat = wal.stat()
+            if change == "hmac":
+                wal.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+                # Keep the signature identical to exercise second-pass HMAC.
+                os.utime(wal, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            else:
+                os.utime(wal, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_at_replay)
+    assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, output) == (change == "none")
+    if change == "none":
+        assert output.stat().st_size == 8192
+        assert output.read_bytes()[4096:8112] == b"D" * 4016
+    else:
+        assert output.read_bytes() == b"previous publication"
+
+
+def test_apply_wechat_wal_committed_frame(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -726,7 +943,7 @@ def test_apply_wechat_wal_committed_frame(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"B" * 4016
 
 
-def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path):
+def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -748,7 +965,7 @@ def test_apply_wechat_wal_rebuilds_stale_index_from_authenticated_wal(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"B" * 4016
 
 
-def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path):
+def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -773,7 +990,7 @@ def test_apply_wechat_wal_recovers_commit_after_valid_but_stale_index(tmp_path):
     assert output.read_bytes()[4096:4096 + 4016] == b"C" * 4016
 
 
-def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path):
+def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -801,7 +1018,7 @@ def test_valid_stale_wechat_index_never_masks_later_page_hmac_failure(tmp_path):
     assert output.read_bytes() == original
 
 
-def test_valid_stale_wechat_index_does_not_apply_uncommitted_tail(tmp_path):
+def test_valid_stale_wechat_index_does_not_apply_uncommitted_tail(tmp_path, wal_backend):
     key = bytes(range(32))
     salt = bytes(range(16))
     output = tmp_path / "decrypted.db"
@@ -1010,3 +1227,74 @@ def test_qq_header_strip_preserves_and_applies_committed_wal(tmp_path):
     value = plain.read_bytes()
     assert value[:16] == b"SQLite format 3\x00"
     assert value[4096:4096 + (4096 - 48)] == b"B" * (4096 - 48)
+
+
+def test_wechat_concurrent_misses_share_only_the_same_database(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first, second = (tmp_path / name for name in ("message_0.db", "message_1.db"))
+    first.touch()
+    second.touch()
+    both_decrypting = Barrier(2)
+    calls = []
+
+    def decrypt(database, key, output):
+        calls.append(database)
+        both_decrypting.wait(timeout=5)
+        output.write_bytes(database.name.encode())
+        return True
+
+    monkeypatch.setattr(wechat_db, "_decrypt_db_v4", decrypt)
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            paths = list(pool.map(
+                lambda db: wechat_db._decrypt_with_cache(db, b"x"), [first, first, second]
+            ))
+        assert sorted(calls) == [first, second]
+        assert paths[0] == paths[1]
+        assert paths[0].read_bytes() == first.name.encode()
+        assert paths[2].read_bytes() == second.name.encode()
+    finally:
+        wechat_db._decrypt_cache_clear()
+
+
+def test_wechat_expiry_and_clear_during_cold_decrypt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    old, new = (tmp_path / name for name in ("message_0.db", "message_1.db"))
+    old.touch()
+    new.touch()
+    started, release = Event(), Event()
+    timers, _ = _manual_timer_type()
+    monkeypatch.setattr(wechat_db.threading, "Timer", timers)
+
+    def decrypt(database, key, output):
+        output.touch()
+        if database == new:
+            started.set()
+            assert release.wait(timeout=5)
+        return True
+
+    monkeypatch.setattr(wechat_db, "_decrypt_db_v4", decrypt)
+    try:
+        expired = wechat_db._decrypt_with_cache(old, b"x")
+        entry = wechat_db._DECRYPT_CACHE[old]
+        entry.deadline = 0
+        with ThreadPoolExecutor(3) as pool:
+            cold = pool.submit(wechat_db._decrypt_with_cache, new, b"x")
+            assert started.wait(timeout=5)
+            try:
+                pool.submit(entry.timer.fire).result(timeout=2)
+                assert not expired.parent.exists()
+                clear = pool.submit(wechat_db._decrypt_cache_clear)
+                assert not clear.done()
+            finally:
+                release.set()
+            plain = cold.result(timeout=2)
+            clear.result(timeout=2)
+            assert not plain.parent.exists()
+            assert new not in wechat_db._DECRYPT_CACHE
+    finally:
+        wechat_db._decrypt_cache_clear()

@@ -102,6 +102,9 @@ if _sys.platform == "darwin":
 if _sys.platform.startswith("linux"):
     _linux_helper_dir = os.path.join(ROOT, "build_pyi", "linux-helper")
     os.makedirs(_linux_helper_dir, exist_ok=True)
+    _accelerator = os.path.join(_linux_helper_dir, "libchatlog_wechat_decrypt.so")
+    _subprocess.run([os.path.join(ROOT, "native/wechat_decrypt_rs/build.sh"), _accelerator], check=True)
+    binaries.append((_accelerator, SCRIPTS_DST))
     _linux_helper = os.path.join(_linux_helper_dir, "linux_memory_scan")
     _linux_compiled = _subprocess.run(
         [

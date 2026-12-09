@@ -164,6 +164,8 @@ jobs:
   build-linux:
     needs: release-ref-gate
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
     defaults:
       run:
         shell: bash -el {0}
@@ -178,6 +180,8 @@ jobs:
         env:
           RELEASE_COMMIT: ${{ needs.release-ref-gate.outputs.release_commit }}
         run: test "$(git rev-parse --verify HEAD)" = "$RELEASE_COMMIT"
+      - name: Install the Linux accelerator build toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Set up exact release Python and SQLite
         uses: conda-incubator/setup-miniconda@8ee1f361103df19b6f8c8655fd3967a8ecb162d5 # v4.0.1
         with:

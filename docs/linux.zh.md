@@ -133,3 +133,26 @@ chatlog-keeper qq --days 7 --out ./out
 
 Linux 独立资产目前只提供 x86_64。aarch64 Ubuntu 可以运行 Python 源码版，但不在
 冻结 GitHub Release 验收范围内。Wine / deepin-wine 不受支持。
+
+### 可选的 Linux 微信 4.x 解密加速
+
+Linux 独立包默认内置加速库。在 Linux 上运行 `pip install .` 时，只要有 Cargo 就会尝试自动构建，缺少工具链或构建失败时仍可使用 Python。从源码目录直接运行的用户可以用以下命令构建。构建需要稳定版 Rust 工具链、C 链接器和首次获取 Cargo 依赖的网络连接。
+
+```bash
+./native/wechat_decrypt_rs/build.sh
+```
+
+脚本将 release 版动态库安装到 `chatlog_keeper/scripts/libchatlog_wechat_decrypt.so`。新进程自动加载包内的动态库，缺失或加载失败时自动使用 Python。删除已安装包内的该文件并重启程序即可切回 Python。
+
+两条路径共用第一页验证、已验证密钥缓存、WAL 提交边界选择和临时文件发布逻辑。达到 1,024 个已提交帧时，新版原生库每批最多处理 256 帧；短提交、旧版库和纯 Python 环境沿用逐帧重放。Rust 后端还负责 WAL 帧的累积校验和计算、密码模式的 PBKDF2 派生，并以 4 MiB 为单位读取后续页面，在 Rayon 线程池中逐页认证和解密。可通过 `RAYON_NUM_THREADS` 调整线程数。
+
+用合成库复现对比（将 `small` 换为 `medium` 或 `large` 可切换规模）：
+
+```bash
+python bench/synthetic_wechat_bench.py --phase generate --profile small --fixture-dir bench/datasets/small
+python bench/synthetic_wechat_bench.py --phase benchmark --fixture-dir bench/datasets/small --variants production,rust --repeat 3
+```
+
+`production` 固定使用 Python 基线，显式选择 `rust` 时必须成功加载动态库。基准对各分片比较 SHA-256，并对两个后端的明文分别执行 SQLite 完整性检查。
+
+最大分片的分阶段计时、medium/large 首批延迟和活跃 WAL 的对照结果见[合成 reader 成本实验](wechat-costs.md)。

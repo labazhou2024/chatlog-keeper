@@ -1,0 +1,2 @@
+include native/wechat_decrypt_rs/Cargo.toml native/wechat_decrypt_rs/Cargo.lock native/wechat_decrypt_rs/build.sh
+recursive-include native/wechat_decrypt_rs/src *.rs

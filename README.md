@@ -95,6 +95,8 @@ cd chatlog-keeper
 python -m pip install .
 ```
 
+Linux standalone builds include the Rust WeChat decryption accelerator by default. On Linux, `pip install .` builds it automatically when Cargo is available and falls back to Python if the build fails or Cargo is missing.
+
 Tagged releases also provide a standalone `chatlog-keeper.exe` for Windows,
 `chatlog-keeper-macos-arm64` for Apple Silicon, and
 `chatlog-keeper-linux-x86_64` for official Ubuntu/Debian clients. The

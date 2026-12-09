@@ -1,6 +1,7 @@
 """Consistent private snapshots of a SQLite/SQLCipher DB family."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import shutil
 import subprocess
@@ -17,6 +18,23 @@ _SQLITE_WAL_MUTATION_LOCKS = 3
 
 
 def _copy_file(source: Path, destination: Path) -> None:
+    if sys.platform == "linux":
+        import fcntl
+
+        with source.open("rb") as src, destination.open("wb") as dst:
+            try:
+                # Linux UAPI _IOW(0x94, 9, int), available in Python 3.12+.
+                fcntl.ioctl(dst.fileno(), getattr(fcntl, "FICLONE", 0x40049409), src.fileno())
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL,
+                    errno.ENOSYS, errno.EPERM,
+                ):
+                    raise
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+        shutil.copystat(source, destination)
+        return
+
     # APFS clone-copy is effectively immediate and avoids reading a changing
     # multi-GB DB through Python. Fall back for non-APFS filesystems/platforms.
     if sys.platform == "darwin":
