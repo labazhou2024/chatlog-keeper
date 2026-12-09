@@ -56,3 +56,6 @@ dist_metadata*/
 
 # Generated synthetic benchmark datasets (large encrypted DBs + manifests).
 /bench/datasets/
+
+/native/wechat_decrypt_rs/target/
+/chatlog_keeper/scripts/libchatlog_wechat_decrypt.so

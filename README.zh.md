@@ -94,6 +94,7 @@ python -m pip install .
 `chatlog-keeper-linux-x86_64`。Mac / Linux 独立包已经内置只读 helper；源码安装
 会在首次取 key 时编译这段可审计的 C helper，因此 macOS 需要 Xcode Command Line
 Tools，Linux 需要 `build-essential`。
+Linux 独立包默认内置并使用 Rust 微信解密加速。源码安装时，若系统有 Cargo，`pip install .` 会自动尝试构建；缺少工具链或构建失败时使用 Python。
 Linux 微信的内部 KDF 捕获还需要系统安装带 Python 支持的 GDB。
 
 请从同一个 [GitHub Release](https://github.com/labazhou2024/chatlog-keeper/releases)

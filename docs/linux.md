@@ -154,3 +154,19 @@ Frida, change Yama, or require root.
 The standalone Linux asset is x86_64-only. aarch64 Ubuntu can run the Python
 source build, but it is not part of the frozen GitHub Release gate. Wine and
 deepin-wine Windows clients are not supported.
+
+### Optional WeChat 4.x snapshot accelerator
+
+Linux standalone builds include the accelerator. On Linux, `pip install .` attempts the build automatically when Cargo is available. A missing toolchain or failed build selects the Python fallback. To build for direct use from a checkout, run
+`./native/wechat_decrypt_rs/build.sh`. Cargo fetches the locked dependencies
+on the first build. The script installs the release library in
+`chatlog_keeper/scripts/libchatlog_wechat_decrypt.so`. A new process automatically
+uses Python if the package-local library is missing or fails to load.
+
+The native path computes WAL frame checksums, derives password-mode keys and authenticates and decrypts
+pages in 4 MiB batches with Rayon. The page-one checks, verified-key cache,
+WAL replay, and atomic output publication are shared with Python.
+`RAYON_NUM_THREADS` controls the Rayon pool size.
+
+To compare both backends on an existing synthetic dataset, run
+`python bench/synthetic_wechat_bench.py --phase benchmark --fixture-dir bench/datasets/small --variants production,rust`.

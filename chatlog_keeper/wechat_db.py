@@ -36,6 +36,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Tuple
 
+from chatlog_keeper import _wechat_native
 from chatlog_keeper.core._windows_process_memory import (
     PROCESS_ACCESS_DENIED,
     ProcessMemoryAccessDenied,
@@ -497,7 +498,7 @@ def _effective_page_keys(enc_key: bytes, db_page1: bytes) -> Optional[Tuple[byte
             return (cached, mac_key) if _wechat_page_authenticated(db_page1, mac_key, 1, 16) else None
 
         # Derive outside the lock so independent shards can run in parallel.
-        derived = hashlib.pbkdf2_hmac("sha512", enc_key, salt, _WECHAT_KDF_ITER, dklen=32)
+        derived = _wechat_native.derive_password(enc_key, salt)
         mac_key = _wechat_mac_key(derived, salt)
         if _wechat_page_authenticated(db_page1, mac_key, 1, 16):
             with _PAGE_KEY_CACHE_LOCK:
@@ -911,7 +912,7 @@ def _decrypt_db_v4(db_path: Path, enc_key: bytes, output_path: Path) -> bool:
 
     try:
         with snapshot_db_family(db_path) as snapshot:
-            if _IS_SHARD_WORKER.get():
+            if _IS_SHARD_WORKER.get() and _wechat_native.backend() is None:
                 # Authenticate against the stable copy and reuse the parent's
                 # verified KDF result. Send the page key over a private pipe.
                 with snapshot.open("rb") as source:
@@ -951,18 +952,16 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
     try:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        native = _wechat_native.backend()
         fd, temporary_name = tempfile.mkstemp(
             prefix=f".{output_path.name}.",
             suffix=".tmp",
             dir=str(output_path.parent),
         )
-        os.close(fd)
         temporary_output = Path(temporary_name)
-        # Decrypt page-by-page so peak memory stays at a single 4 KB page.
-        # Reading the whole DB into memory at once can exhaust RAM (same
-        # streaming approach as qq_db).
-        pages = 0
-        with open(db_path, "rb") as f, open(temporary_output, "wb") as out:
+        # Native code shares the file offsets with these streams.
+        buffering = 0 if native is not None else -1
+        with os.fdopen(fd, "wb", buffering=buffering) as out, open(db_path, "rb", buffering=buffering) as f:
             first = f.read(PAGE_SZ)
             if len(first) < PAGE_SZ:
                 logger.warning(f"DB too small to decrypt: {db_path.name}")
@@ -991,28 +990,16 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                 and plain[24:28] == plain[92:96]
                 else None
             )
-            out.write(plain)
-            pages = 1
-            padding_pages = 0
-            while True:
-                page = f.read(PAGE_SZ)
-                if not page:
-                    break
-                if len(page) != PAGE_SZ:
-                    raise OSError("encrypted DB has a truncated trailing page")
-                page_no = pages + padding_pages + 1
-                if logical_pages is not None and page_no > logical_pages:
-                    if any(page):
-                        raise OSError("nonzero data beyond authenticated database size")
-                    padding_pages += 1
-                    continue
-                plain = decrypt_page(page, page_no)
-                if plain is None:
-                    raise OSError(f"page {page_no} authentication failed")
-                out.write(plain)
-                pages += 1
-            if logical_pages is not None and pages < logical_pages:
-                raise OSError("encrypted DB is shorter than authenticated database size")
+            if out.write(plain) != PAGE_SZ:
+                raise OSError("short write of database header")
+            if native is not None:
+                pages = native.wechat_stream_v1(
+                    f.fileno(), out.fileno(), bytes(page_key), mac_key, logical_pages or 0,
+                )
+                if pages < 1:
+                    raise OSError("native main database authentication or I/O failed")
+            else:
+                pages = _decrypt_python_tail(f, out, decrypt_page, logical_pages)
 
         wal_frames = _apply_wechat_wal(
             db_path.with_name(db_path.name + "-wal"),
@@ -1039,6 +1026,32 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                 temporary_output.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _decrypt_python_tail(source, output, decrypt_page, logical_pages):
+    """Process pages following the authenticated first page."""
+    pages = 1
+    padding_pages = 0
+    while True:
+        page = source.read(4096)
+        if not page:
+            break
+        if len(page) != 4096:
+            raise OSError("encrypted DB has a truncated trailing page")
+        page_no = pages + padding_pages + 1
+        if logical_pages is not None and page_no > logical_pages:
+            if any(page):
+                raise OSError("nonzero data beyond authenticated database size")
+            padding_pages += 1
+            continue
+        plain = decrypt_page(page, page_no)
+        if plain is None:
+            raise OSError(f"page {page_no} authentication failed")
+        output.write(plain)
+        pages += 1
+    if logical_pages is not None and pages < logical_pages:
+        raise OSError("encrypted DB is shorter than authenticated database size")
+    return pages
 
 
 def _decrypt_wechat_page(

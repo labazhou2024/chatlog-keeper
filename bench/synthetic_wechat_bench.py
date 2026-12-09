@@ -62,7 +62,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -86,6 +86,7 @@ SHM_SIZE = 32768
 FOUR_MIB_WAL_MB = 4_194_304 / 1e6  # 4.194304 MB (1,018 frames, exact WCDB size)
 
 VARIANTS = ("production", "hoisted", "batched", "parallel", "parallel-shards")
+OPTIONAL_VARIANTS = ("rust",)
 PIPELINE_MODES = ("snapshot_only", "decrypt_with_snapshot", "end_to_end_reader")
 
 
@@ -1354,6 +1355,8 @@ def run_variant(variant, shards, output_dir: Path, enc_key: bytes, workers: int)
     started = time.perf_counter()
     per_shard = []
     ok = True
+    if variant == "rust" and wechat_db._wechat_native.backend() is None:
+        raise SystemExit("rust variant requires native/wechat_decrypt_rs/build.sh")
     if variant == "parallel-shards":
         for index, encrypted in enumerate(shards):
             (output_dir / f"plain-{index:02d}-{encrypted.name}").unlink(missing_ok=True)
@@ -1363,7 +1366,7 @@ def run_variant(variant, shards, output_dir: Path, enc_key: bytes, workers: int)
             output = output_dir / f"plain-{index:02d}-{encrypted.name}"
             output.unlink(missing_ok=True)
             shard_started = time.perf_counter()
-            if variant == "production":
+            if variant in ("production", "rust"):
                 result = wechat_db._decrypt_db_v4_snapshot(encrypted, enc_key, output)
             elif variant == "hoisted":
                 result = decrypt_local(encrypted, enc_key, output, chunk_pages=1)
@@ -1673,13 +1676,14 @@ def _run_benchmark(
                 if reference is None:
                     baseline = variant
                     reference = digests
+                elif digests != reference:
+                    print(f"{variant}: OUTPUT MISMATCH against {baseline}", flush=True)
+                    return 1
+                if variant == baseline or variant == "rust":
                     sqlite_ok, sqlite_msg = _verify_decrypted_sqlite(output_dir, shards)
                     if not sqlite_ok:
                         print(f"{variant}: SQLITE INTEGRITY FAILED ({sqlite_msg})", flush=True)
                         return 1
-                elif digests != reference:
-                    print(f"{variant}: OUTPUT MISMATCH against {baseline}", flush=True)
-                    return 1
 
             best_run = min(runs, key=lambda run: run["elapsed"])
             best = best_run["elapsed"]
@@ -1751,9 +1755,9 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4)
     parser.add_argument(
         "--variants",
-        help=f"Comma-separated subset of variants ({','.join(VARIANTS + PIPELINE_MODES)}).",
+        help=f"Comma-separated subset of variants ({','.join(VARIANTS + OPTIONAL_VARIANTS + PIPELINE_MODES)}).",
     )
-    parser.add_argument("--variant", choices=VARIANTS + PIPELINE_MODES)
+    parser.add_argument("--variant", choices=VARIANTS + OPTIONAL_VARIANTS + PIPELINE_MODES)
     parser.add_argument("--fixture-dir", help="Directory to write or read the synthetic dataset.")
     parser.add_argument("--out", help="Output directory (internal --phase decrypt only).")
     parser.add_argument(
@@ -1779,13 +1783,18 @@ def main() -> int:
                 bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
             )
         else:
-            result = run_variant(
-                args.variant,
-                shards,
-                Path(args.out),
-                bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
-                args.workers,
+            # Preserve historical Python baselines including KDF and WAL checksum.
+            backend = nullcontext() if args.variant == "rust" else patch.object(
+                wechat_db._wechat_native, "backend", lambda: None
             )
+            with backend:
+                result = run_variant(
+                    args.variant,
+                    shards,
+                    Path(args.out),
+                    bytes.fromhex(os.environ["BENCH_KEY_HEX"]),
+                    args.workers,
+                )
         print(json.dumps(result))
         return 0 if result["ok"] else 1
 
@@ -1795,8 +1804,8 @@ def main() -> int:
         else VARIANTS + PIPELINE_MODES
     )
     for v in variants:
-        if v not in VARIANTS + PIPELINE_MODES:
-            raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS + PIPELINE_MODES}")
+        if v not in VARIANTS + OPTIONAL_VARIANTS + PIPELINE_MODES:
+            raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS + OPTIONAL_VARIANTS + PIPELINE_MODES}")
 
     if args.phase == "benchmark":
         if not args.fixture_dir:

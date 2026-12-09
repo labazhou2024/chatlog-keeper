@@ -79,6 +79,8 @@ jobs:
 
   linux-release-runtime:
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
     defaults:
       run:
         shell: bash -el {0}
@@ -87,6 +89,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the Linux accelerator build toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Set up exact release Python and SQLite
         uses: conda-incubator/setup-miniconda@8ee1f361103df19b6f8c8655fd3967a8ecb162d5 # v4.0.1
         with:
@@ -139,6 +143,7 @@ jobs:
               "linux_memory_scan",
               "linux_wechat_key_capture.c",
               "linux_wechat_key_capture.so",
+              "libchatlog_wechat_decrypt.so",
               "linux_wechat_gdb_capture.py",
           ):
               assert archive.extract("chatlog_keeper/scripts/" + helper), helper

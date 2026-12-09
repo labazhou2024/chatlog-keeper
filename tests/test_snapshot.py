@@ -272,6 +272,23 @@ def _encrypted_header_page(page_key, salt, page_count, *, version_valid=7):
     return _encrypted_page(page_key, salt, 1, bytes(plain[16:]))
 
 
+def test_wechat_unloadable_library_uses_python(tmp_path, monkeypatch):
+    native = wechat_db._wechat_native
+    native.backend.cache_clear()
+    try:
+        def broken_library(path):
+            raise OSError("incompatible library")
+
+        monkeypatch.setattr(native.ctypes, "CDLL", broken_library)
+        key = bytes(range(32))
+        encrypted = tmp_path / "message.db"
+        encrypted.write_bytes(_encrypted_header_page(key, bytes(range(16)), 1))
+        assert native.backend() is None
+        assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, tmp_path / "plain.db")
+    finally:
+        native.backend.cache_clear()
+
+
 def test_wechat_initialize_and_snapshot_share_verified_page_keys(tmp_path, monkeypatch):
     directory = tmp_path / "wxid_test" / "db_storage" / "message"
     directory.mkdir(parents=True)
@@ -282,14 +299,13 @@ def test_wechat_initialize_and_snapshot_share_verified_page_keys(tmp_path, monke
         (directory / f"message_{i}.db").write_bytes(_encrypted_header_page(page_key, salt, 1))
 
     derivations = []
-    pbkdf2 = hashlib.pbkdf2_hmac
+    derive = wechat_db._wechat_native.derive_password
 
-    def count_kdf(name, key, salt, iterations, dklen):
-        if iterations == 256000:
-            derivations.append(salt)
-        return pbkdf2(name, key, salt, iterations, dklen)
+    def count_kdf(key, salt):
+        derivations.append(salt)
+        return derive(key, salt)
 
-    monkeypatch.setattr(hashlib, "pbkdf2_hmac", count_kdf)
+    monkeypatch.setattr(wechat_db._wechat_native, "derive_password", count_kdf)
     monkeypatch.setattr(wechat_db, "load_cached_wechat_key_for_account", lambda _: password)
     reader = wechat_db.WeChatDBReader(tmp_path, allow_live_key_extract=False)
     assert reader.initialize()
@@ -317,6 +333,15 @@ def test_wechat_initialize_and_snapshot_share_verified_page_keys(tmp_path, monke
     wechat_db._decrypt_cache_clear()
     assert wechat_db._verify_key_v4(password, original)
     assert len(derivations) == 4
+
+
+@pytest.mark.parametrize("big_endian", [False, True])
+def test_wal_frame_checksum_matches_python(big_endian, monkeypatch):
+    data = bytes(range(256)) * 16 + b"12345678"
+    seed = (0xFFFFFFFE, 0xFFFFFFFF)
+    actual = _wal._checksum_bytes(data, seed, big_endian=big_endian)
+    monkeypatch.setattr(wechat_db._wechat_native, "backend", lambda: None)
+    assert actual == _wal._checksum_bytes(data, seed, big_endian=big_endian)
 
 
 def _wal_bytes(frames, *, salt1=0x11223344, salt2=0x55667788):
@@ -529,6 +554,23 @@ def test_wechat_main_db_rejects_page_two_tampering_without_mutating_output(
 
     assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
     assert output.read_bytes() == original
+    assert list(tmp_path.glob(".plain.db.*.tmp")) == []
+
+
+def test_wechat_rejects_corruption_after_first_native_batch(tmp_path):
+    key = bytes(range(32))
+    salt = bytes(range(16))
+    encrypted = tmp_path / "message.db"
+    with encrypted.open("wb") as stream:
+        stream.write(_encrypted_header_page(key, salt, 1026))
+        for number in range(2, 1026):
+            stream.write(_encrypted_page(key, salt, number, b"B"))
+        stream.write(_encrypted_page(key, salt, 1025, b"B"))  # replay in slot 1026
+    output = tmp_path / "plain.db"
+    output.write_bytes(b"previous snapshot")
+
+    assert not wechat_db._decrypt_db_v4_snapshot(encrypted, key, output)
+    assert output.read_bytes() == b"previous snapshot"
     assert list(tmp_path.glob(".plain.db.*.tmp")) == []
 
 

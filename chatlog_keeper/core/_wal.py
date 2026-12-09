@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from chatlog_keeper import _wechat_native
+
 _WAL_MAGIC_LITTLE_CHECKSUM = 0x377F0682
 _WAL_MAGIC_BIG_CHECKSUM = 0x377F0683
 _WAL_VERSION = 3007000
@@ -54,6 +56,11 @@ def _checksum_bytes(
 ) -> tuple[int, int]:
     if len(data) % 8:
         raise WalValidationError("WAL checksum input is not 8-byte aligned")
+    if len(data) >= 4096 and isinstance(data, bytes):
+        native = _wechat_native.backend()
+        if native is not None:
+            packed = native.wal_checksum_v1(data, len(data), big_endian, *checksum)
+            return packed >> 32, packed & 0xFFFFFFFF
     endian = ">" if big_endian else "<"
     values = struct.unpack(f"{endian}{len(data) // 4}I", data)
     s0, s1 = checksum
