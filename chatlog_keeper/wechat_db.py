@@ -13,6 +13,8 @@ Storage layout (Weixin 4.x):
 """
 import ctypes
 import ctypes.wintypes as wt
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 import hashlib
 import hmac as hmac_mod
@@ -453,6 +455,9 @@ def find_msg_databases(wxid_dir: Path) -> list:
 # decrypt with the derived page key opens cleanly in sqlite3 (Msg_* tables) and
 # HMAC-SHA512(salt^0x3a, fast_kdf_iter=2) matches.
 _WECHAT_KDF_ITER = 256000
+_PAGE_KEY_CACHE_LIMIT = 128
+_PAGE_KEY_CACHE = OrderedDict()
+_PAGE_KEY_CACHE_LOCK = threading.Lock()
 
 
 def _hmac_check_pagekey(page_key: bytes, db_page1: bytes) -> bool:
@@ -485,8 +490,24 @@ def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
     if _hmac_check_pagekey(enc_key, db_page1):
         return enc_key
     try:
-        derived = hashlib.pbkdf2_hmac("sha512", enc_key, db_page1[:16], _WECHAT_KDF_ITER, dklen=32)
+        salt = bytes(db_page1[:16])
+        cache_key = (hashlib.sha256(enc_key).digest(), salt)
+        with _PAGE_KEY_CACHE_LOCK:
+            cache = _PAGE_KEY_CACHE
+            cached = cache.get(cache_key)
+            if cached is not None:
+                cache.move_to_end(cache_key)
+        if cached is not None:
+            return cached if _hmac_check_pagekey(cached, db_page1) else None
+
+        # Derive outside the lock so independent shards can run in parallel.
+        derived = hashlib.pbkdf2_hmac("sha512", enc_key, salt, _WECHAT_KDF_ITER, dklen=32)
         if _hmac_check_pagekey(derived, db_page1):
+            with _PAGE_KEY_CACHE_LOCK:
+                if cache is _PAGE_KEY_CACHE:
+                    cache[cache_key] = derived
+                    if len(cache) > _PAGE_KEY_CACHE_LIMIT:
+                        cache.popitem(last=False)
             return derived
     except Exception:
         pass
@@ -2768,7 +2789,12 @@ def _scavenge_decrypt_cache(
 
 
 def _decrypt_cache_clear(*, retry_failed: bool = True):
-    """Cancel timers and retain failed deletions for retry/startup scavenging."""
+    """Clear derived keys, cancel timers and retain failed deletions for retry."""
+    global _PAGE_KEY_CACHE
+    with _PAGE_KEY_CACHE_LOCK:
+        _PAGE_KEY_CACHE.clear()
+        # In-flight derivations must not repopulate the cache after a clear.
+        _PAGE_KEY_CACHE = OrderedDict()
     with _DECRYPT_CACHE_LOCK:
         entries = list(_DECRYPT_CACHE.values())
         pending_entries = list(_DECRYPT_PENDING_DELETES.items())
@@ -3003,11 +3029,17 @@ class WeChatDBReader:
         # salt (see _effective_page_key).
         cached = load_cached_wechat_key_for_account(self.account_id)
         if cached and len(cached) == 32:
-            for db in db_files:
+            def verifies(db: Path) -> bool:
                 page1 = _read_stable_page1(db)
-                if not page1:
-                    continue
-                if _verify_key_v4(cached, page1):
+                return bool(page1 and _verify_key_v4(cached, page1))
+
+            if sys.platform.startswith("linux") and len(db_files) > 1:
+                with ThreadPoolExecutor(max_workers=min(8, len(db_files))) as pool:
+                    verified = list(pool.map(verifies, db_files))
+            else:
+                verified = map(verifies, db_files)
+            for db, valid in zip(db_files, verified):
+                if valid:
                     self.enc_keys[db] = cached
             if self.enc_keys:
                 logger.info(f"{len(self.enc_keys)}/{len(db_files)} WeChat DB(s) "

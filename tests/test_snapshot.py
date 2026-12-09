@@ -241,6 +241,53 @@ def _encrypted_header_page(page_key, salt, page_count, *, version_valid=7):
     return _encrypted_page(page_key, salt, 1, bytes(plain[16:]))
 
 
+def test_wechat_initialize_and_snapshot_share_verified_page_keys(tmp_path, monkeypatch):
+    directory = tmp_path / "wxid_test" / "db_storage" / "message"
+    directory.mkdir(parents=True)
+    password = os.urandom(32)
+    salts = [os.urandom(16), os.urandom(16)]
+    for i, salt in enumerate(salts):
+        page_key = hashlib.pbkdf2_hmac("sha512", password, salt, 256000, dklen=32)
+        (directory / f"message_{i}.db").write_bytes(_encrypted_header_page(page_key, salt, 1))
+
+    derivations = []
+    pbkdf2 = hashlib.pbkdf2_hmac
+
+    def count_kdf(name, key, salt, iterations, dklen):
+        if iterations == 256000:
+            derivations.append(salt)
+        return pbkdf2(name, key, salt, iterations, dklen)
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", count_kdf)
+    monkeypatch.setattr(wechat_db, "load_cached_wechat_key_for_account", lambda _: password)
+    reader = wechat_db.WeChatDBReader(tmp_path, allow_live_key_extract=False)
+    assert reader.initialize()
+    assert len(reader.enc_keys) == 2
+    output = tmp_path / "decrypted.db"
+    for db, key in reader.enc_keys.items():
+        assert wechat_db._decrypt_db_v4_snapshot(db, key, output)
+    assert sorted(derivations) == sorted(salts)
+
+    db = directory / "message_0.db"
+    original = db.read_bytes()
+    corrupt = bytearray(original)
+    corrupt[-1] ^= 1
+    db.write_bytes(corrupt)
+    output.unlink()
+    assert not wechat_db._decrypt_db_v4_snapshot(db, password, output)
+    assert not output.exists()
+    assert len(derivations) == 2
+
+    db.write_bytes(original)
+    assert not wechat_db._decrypt_db_v4_snapshot(db, os.urandom(32), output)
+    assert not output.exists()
+    assert len(derivations) == 3
+
+    wechat_db._decrypt_cache_clear()
+    assert wechat_db._verify_key_v4(password, original)
+    assert len(derivations) == 4
+
+
 def _wal_bytes(frames, *, salt1=0x11223344, salt2=0x55667788):
     magic = 0x377F0682
     header_24 = struct.pack(
