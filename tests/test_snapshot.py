@@ -7,6 +7,7 @@ import struct
 import sys
 import time
 from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
 from Crypto.Cipher import AES
@@ -475,7 +476,7 @@ def test_wechat_preallocation_never_masks_invalid_pages(
 
 
 @pytest.mark.parametrize("corrupt_wal", [False, True])
-def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corrupt_wal):
+def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corrupt_wal, monkeypatch):
     key = bytes(range(32))
     salt = bytes(range(16))
     encrypted = tmp_path / "message.db"
@@ -492,7 +493,10 @@ def test_wechat_preallocation_preserves_authenticated_wal_growth(tmp_path, corru
     ])[0])
     output = tmp_path / "plain.db"
 
+    derive_mac_key = Mock(wraps=wechat_db._wechat_mac_key)
+    monkeypatch.setattr(wechat_db, "_wechat_mac_key", derive_mac_key)
     assert wechat_db._decrypt_db_v4_snapshot(encrypted, key, output) is not corrupt_wal
+    derive_mac_key.assert_called_once_with(key, salt)
     if corrupt_wal:
         assert not output.exists()
     else:

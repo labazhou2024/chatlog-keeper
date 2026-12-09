@@ -460,25 +460,18 @@ _PAGE_KEY_CACHE = OrderedDict()
 _PAGE_KEY_CACHE_LOCK = threading.Lock()
 
 
-def _hmac_check_pagekey(page_key: bytes, db_page1: bytes) -> bool:
-    """Standard SQLCipher-4 page-1 HMAC check given the actual 32-byte AES page key.
-    HMAC-SHA512 over page1[16:4032] + LE-u32 page number, key = PBKDF2-HMAC-SHA512(
-    page_key, salt^0x3A, fast_kdf_iter=2, 32)."""
-    PAGE_SZ = 4096
-    SALT_SZ = 16
-    try:
-        salt = db_page1[:SALT_SZ]
-        mac_salt = bytes(b ^ 0x3A for b in salt)
-        mac_key = hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
-        hm = hmac_mod.new(mac_key, db_page1[SALT_SZ: PAGE_SZ - 64], hashlib.sha512)
-        hm.update(struct.pack("<I", 1))
-        return hm.digest() == db_page1[PAGE_SZ - 64: PAGE_SZ]
-    except Exception:
-        return False
+def _wechat_mac_key(page_key: bytes, salt: bytes) -> bytes:
+    mac_salt = bytes(value ^ 0x3A for value in salt)
+    return hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
 
 
-def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
-    """Return the actual AES page key for THIS db (or None if enc_key does not fit),
+def _wechat_page_authenticated(page: bytes, mac_key: bytes, page_no: int, prefix: int) -> bool:
+    digest = hmac_mod.digest(mac_key, page[prefix:4032] + struct.pack("<I", page_no), "sha512")
+    return hmac_mod.compare_digest(digest, page[4032:4096])
+
+
+def _effective_page_keys(enc_key: bytes, db_page1: bytes) -> Optional[Tuple[bytes, bytes]]:
+    """Return the AES and MAC keys for THIS db (or None if enc_key does not fit),
     validated by the page-1 HMAC. Handles both WeChat key schemes:
       - raw-key mode (WeChat 4.0.x / older): enc_key IS the page key.
       - password mode (WeChat 4.1.10.31+): page key = PBKDF2-HMAC-SHA512(
@@ -487,10 +480,12 @@ def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
     decrypts every db (each derives its own page key)."""
     if not enc_key or len(enc_key) != 32 or not db_page1 or len(db_page1) < 4096:
         return None
-    if _hmac_check_pagekey(enc_key, db_page1):
-        return enc_key
     try:
         salt = bytes(db_page1[:16])
+        mac_key = _wechat_mac_key(enc_key, salt)
+        if _wechat_page_authenticated(db_page1, mac_key, 1, 16):
+            return enc_key, mac_key
+
         cache_key = (hashlib.sha256(enc_key).digest(), salt)
         with _PAGE_KEY_CACHE_LOCK:
             cache = _PAGE_KEY_CACHE
@@ -498,20 +493,27 @@ def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
             if cached is not None:
                 cache.move_to_end(cache_key)
         if cached is not None:
-            return cached if _hmac_check_pagekey(cached, db_page1) else None
+            mac_key = _wechat_mac_key(cached, salt)
+            return (cached, mac_key) if _wechat_page_authenticated(db_page1, mac_key, 1, 16) else None
 
         # Derive outside the lock so independent shards can run in parallel.
         derived = hashlib.pbkdf2_hmac("sha512", enc_key, salt, _WECHAT_KDF_ITER, dklen=32)
-        if _hmac_check_pagekey(derived, db_page1):
+        mac_key = _wechat_mac_key(derived, salt)
+        if _wechat_page_authenticated(db_page1, mac_key, 1, 16):
             with _PAGE_KEY_CACHE_LOCK:
                 if cache is _PAGE_KEY_CACHE:
                     cache[cache_key] = derived
                     if len(cache) > _PAGE_KEY_CACHE_LIMIT:
                         cache.popitem(last=False)
-            return derived
+            return derived, mac_key
     except Exception:
         pass
     return None
+
+
+def _effective_page_key(enc_key: bytes, db_page1: bytes) -> Optional[bytes]:
+    keys = _effective_page_keys(enc_key, db_page1)
+    return keys[0] if keys else None
 
 
 def _verify_key_v4(enc_key: bytes, db_page1: bytes) -> bool:
@@ -949,12 +951,14 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                 return False
             # Derive the actual AES page key from page-1 salt (handles 4.1.10.31 password
             # mode where enc_key is the master key needing PBKDF2-256000; raw-key for older).
-            page_key = _effective_page_key(enc_key, first)
-            if page_key is None:
+            keys = _effective_page_keys(enc_key, first)
+            if keys is None:
                 logger.warning(f"Decryption: enc_key does not fit {db_path.name} (page-1 HMAC fail)")
                 return False
             # Authenticate every main page before publishing any plaintext.
-            plain = _decrypt_wechat_page(first, page_key, first[:16], 1)
+            page_key, mac_key = keys
+            decrypt_page = _wechat_page_decryptor(page_key, mac_key)
+            plain = decrypt_page(first, 1)
             if plain is None:
                 raise OSError("page 1 authentication failed")
             # Native Linux WCDB may preallocate whole zero pages past the
@@ -984,12 +988,7 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
                         raise OSError("nonzero data beyond authenticated database size")
                     padding_pages += 1
                     continue
-                plain = _decrypt_wechat_page(
-                    page,
-                    page_key,
-                    first[:16],
-                    page_no,
-                )
+                plain = decrypt_page(page, page_no)
                 if plain is None:
                     raise OSError(f"page {page_no} authentication failed")
                 out.write(plain)
@@ -1002,6 +1001,7 @@ def _decrypt_db_v4_snapshot(db_path: Path, enc_key: bytes, output_path: Path) ->
             page_key,
             first[:16],
             temporary_output,
+            decrypt_page=decrypt_page,
         )
         os.replace(temporary_output, output_path)
         temporary_output = None
@@ -1030,31 +1030,32 @@ def _decrypt_wechat_page(
     page_no: int,
 ) -> Optional[bytes]:
     """HMAC-verify and decrypt one SQLCipher-4 main/WAL page image."""
+    if len(page) != 4096 or page_no <= 0:
+        return None
+    try:
+        return _wechat_page_decryptor(page_key, _wechat_mac_key(page_key, salt))(page, page_no)
+    except ImportError:
+        return None
+
+
+def _wechat_page_decryptor(page_key: bytes, mac_key: bytes) -> Callable[[bytes, int], Optional[bytes]]:
     try:
         from Crypto.Cipher import AES
     except ImportError:
-        try:
-            from Cryptodome.Cipher import AES
-        except ImportError:
+        from Cryptodome.Cipher import AES
+
+    def decrypt_page(page: bytes, page_no: int) -> Optional[bytes]:
+        if len(page) != 4096 or page_no <= 0:
             return None
-    page_size = 4096
-    reserve = 80
-    if len(page) != page_size or page_no <= 0:
-        return None
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = hashlib.pbkdf2_hmac("sha512", page_key, mac_salt, 2, dklen=32)
-    prefix = 16 if page_no == 1 else 0
-    hm = hmac_mod.new(mac_key, page[prefix: page_size - 64], hashlib.sha512)
-    hm.update(struct.pack("<I", page_no))
-    if not hmac_mod.compare_digest(hm.digest(), page[page_size - 64:]):
-        return None
-    iv = page[page_size - reserve: page_size - 64]
-    body = AES.new(page_key, AES.MODE_CBC, iv).decrypt(
-        page[prefix: page_size - reserve]
-    )
-    if page_no == 1:
-        return b"SQLite format 3\x00" + body + page[page_size - reserve:]
-    return body + page[page_size - reserve:]
+        prefix = 16 if page_no == 1 else 0
+        if not _wechat_page_authenticated(page, mac_key, page_no, prefix):
+            return None
+        body = AES.new(page_key, AES.MODE_CBC, page[4016:4032]).decrypt(page[prefix:4016])
+        if page_no == 1:
+            return b"SQLite format 3\x00" + body + page[4016:]
+        return body + page[4016:]
+
+    return decrypt_page
 
 
 def _decrypt_wal_page(page: bytes, page_key: bytes, salt: bytes, page_no: int) -> Optional[bytes]:
@@ -1067,6 +1068,8 @@ def _apply_wechat_wal(
     page_key: bytes,
     salt: bytes,
     output_path: Path,
+    *,
+    decrypt_page: Optional[Callable[[bytes, int], Optional[bytes]]] = None,
 ) -> int:
     """Apply authenticated frames, rebuilding only a stale copied WAL index.
 
@@ -1084,9 +1087,8 @@ def _apply_wechat_wal(
         if wal_path.name.endswith("-wal")
         else wal_path.name + "-shm"
     )
-    decrypt_page = lambda page, page_no: _decrypt_wal_page(
-        page, page_key, salt, page_no
-    )
+    if decrypt_page is None:
+        decrypt_page = _wechat_page_decryptor(page_key, _wechat_mac_key(page_key, salt))
     try:
         indexed_plan = _wal.inspect_wal(
             wal_path,

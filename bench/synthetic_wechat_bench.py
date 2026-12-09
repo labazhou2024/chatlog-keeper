@@ -1416,7 +1416,7 @@ def run_pipeline(mode, shards, fixture_dir, manifest, output_dir, enc_key):
         for name, stage in (
             ("_decrypt_db_v4", "snapshot"),
             ("_decrypt_db_v4_snapshot", "decrypt"),
-            ("_effective_page_key", "kdf"),
+            ("_effective_page_keys", "kdf"),
             ("_apply_wechat_wal", "wal"),
         ):
             fn = getattr(wechat_db, name)
