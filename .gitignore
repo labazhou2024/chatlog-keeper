@@ -53,3 +53,6 @@ dist_metadata*/
 
 # Local cross-device acceptance harnesses can contain machine-specific paths.
 .tmp_windows_chat_acceptance.py
+
+# Generated synthetic benchmark datasets (large encrypted DBs + manifests).
+/bench/datasets/
