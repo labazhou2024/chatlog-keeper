@@ -21,7 +21,8 @@ are retained for compatibility.
 Pipeline runs use a fresh process and a cold reader decrypt cache. The reader
 authenticates every message shard and requests the first 500 rows of the first
 synthetic group. Stage times are exclusive: KDF includes page-one key checks,
-decrypt includes main-page authentication and output, WAL includes replay, and
+decrypt includes main-page authentication and output (plus startup and WAL
+replay in independent shard workers), WAL includes in-process replay, and
 query includes SQLite reads, zstd decoding and contact decoration. The JSON
 report retains individual runs for comparisons with the same profile and seed.
 Peak RSS (MiB) includes simultaneously sampled Linux workers; shared resident
@@ -59,6 +60,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -1387,22 +1389,32 @@ def run_variant(variant, shards, output_dir: Path, enc_key: bytes, workers: int)
 def run_pipeline(mode, shards, fixture_dir, manifest, output_dir, enc_key):
     """Measure exclusive wall time at production call boundaries in a fresh process."""
     stages = dict.fromkeys(("initialize", "kdf", "snapshot", "decrypt", "wal", "query"), 0.0)
-    active = []
+    # Attribute overlapping wall intervals once, to the most specific
+    # active stage. Worker decrypt includes interpreter startup and WAL replay.
+    priority = ("kdf", "wal", "decrypt", "snapshot", "initialize", "query")
+    active = dict.fromkeys(priority, 0)
+    lock = threading.Lock()
+    last_change = time.perf_counter()
+
+    def transition(stage, change):
+        nonlocal last_change
+        with lock:
+            now = time.perf_counter()
+            for name in priority:
+                if active[name]:
+                    stages[name] += now - last_change
+                    break
+            last_change = now
+            active[stage] += change
 
     @contextmanager
     def measure(stage):
-        start = time.perf_counter()
-        active.append(stage)
+        transition(stage, 1)
         try:
             yield
         finally:
-            elapsed = time.perf_counter() - start
-            stages[active.pop()] += elapsed
-            if active:
-                stages[active[-1]] -= elapsed
+            transition(stage, -1)
 
-    # Subtract nested calls so stage durations can be added. Query includes
-    # row normalization, zstd decoding and display-name resolution.
     def timed(fn, stage):
         def wrapper(*args, **kwargs):
             with measure(stage):
@@ -1416,6 +1428,7 @@ def run_pipeline(mode, shards, fixture_dir, manifest, output_dir, enc_key):
         for name, stage in (
             ("_decrypt_db_v4", "snapshot"),
             ("_decrypt_db_v4_snapshot", "decrypt"),
+            ("_decrypt_in_worker", "decrypt"),
             ("_effective_page_keys", "kdf"),
             ("_apply_wechat_wal", "wal"),
         ):

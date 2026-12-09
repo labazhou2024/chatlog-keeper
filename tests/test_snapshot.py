@@ -1091,3 +1091,74 @@ def test_qq_header_strip_preserves_and_applies_committed_wal(tmp_path):
     value = plain.read_bytes()
     assert value[:16] == b"SQLite format 3\x00"
     assert value[4096:4096 + (4096 - 48)] == b"B" * (4096 - 48)
+
+
+def test_wechat_concurrent_misses_share_only_the_same_database(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first, second = (tmp_path / name for name in ("message_0.db", "message_1.db"))
+    first.touch()
+    second.touch()
+    both_decrypting = Barrier(2)
+    calls = []
+
+    def decrypt(database, key, output):
+        calls.append(database)
+        both_decrypting.wait(timeout=5)
+        output.write_bytes(database.name.encode())
+        return True
+
+    monkeypatch.setattr(wechat_db, "_decrypt_db_v4", decrypt)
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            paths = list(pool.map(
+                lambda db: wechat_db._decrypt_with_cache(db, b"x"), [first, first, second]
+            ))
+        assert sorted(calls) == [first, second]
+        assert paths[0] == paths[1]
+        assert paths[0].read_bytes() == first.name.encode()
+        assert paths[2].read_bytes() == second.name.encode()
+    finally:
+        wechat_db._decrypt_cache_clear()
+
+
+def test_wechat_expiry_and_clear_during_cold_decrypt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    old, new = (tmp_path / name for name in ("message_0.db", "message_1.db"))
+    old.touch()
+    new.touch()
+    started, release = Event(), Event()
+    timers, _ = _manual_timer_type()
+    monkeypatch.setattr(wechat_db.threading, "Timer", timers)
+
+    def decrypt(database, key, output):
+        output.touch()
+        if database == new:
+            started.set()
+            assert release.wait(timeout=5)
+        return True
+
+    monkeypatch.setattr(wechat_db, "_decrypt_db_v4", decrypt)
+    try:
+        expired = wechat_db._decrypt_with_cache(old, b"x")
+        entry = wechat_db._DECRYPT_CACHE[old]
+        entry.deadline = 0
+        with ThreadPoolExecutor(3) as pool:
+            cold = pool.submit(wechat_db._decrypt_with_cache, new, b"x")
+            assert started.wait(timeout=5)
+            try:
+                pool.submit(entry.timer.fire).result(timeout=2)
+                assert not expired.parent.exists()
+                clear = pool.submit(wechat_db._decrypt_cache_clear)
+                assert not clear.done()
+            finally:
+                release.set()
+            plain = cold.result(timeout=2)
+            clear.result(timeout=2)
+            assert not plain.parent.exists()
+            assert new not in wechat_db._DECRYPT_CACHE
+    finally:
+        wechat_db._decrypt_cache_clear()
