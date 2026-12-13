@@ -1,9 +1,10 @@
 """Cross-account and cross-conversation regression cases using synthetic records."""
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
-from chatlog_keeper import qq_db
+from chatlog_keeper import cli, qq_db
 from chatlog_keeper.export import export_html
 
 
@@ -63,3 +64,16 @@ def test_qq_export_preserves_long_text_and_whitespace(monkeypatch):
     monkeypatch.setattr(reader, "read_recent", lambda **kwargs: [row])
     exported = reader.read_recent_dicts(stamp.timestamp() - 1, stamp.timestamp() + 1)
     assert exported[0]["content"] == text
+
+
+@pytest.mark.parametrize("owner,sender,expected", [
+    ("wxid_alex", "wxid_alex", True),
+    ("wxid_alex_6bAe", "wxid_alex", True),
+    ("wxid_alex_6bAe", "wxid_al", False),
+    ("wxid_alexandra", "wxid_alex", False),
+    ("wxid_alex_extra", "wxid_alex", False),
+    ("wxid_alex", None, False),
+])
+def test_wechat_sender_must_match_complete_id(owner, sender, expected):
+    result = cli._wx_msg_to_dict(SimpleNamespace(sender=sender), self_wxid=owner)
+    assert result["is_self"] is expected

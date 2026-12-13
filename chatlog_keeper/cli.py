@@ -8,6 +8,7 @@ Subcommands::
 
     chatlog-keeper probe                        what's available here + key status
     chatlog-keeper directory --source qq|wechat list accounts + conversations
+    chatlog-keeper inbox threads|read|draft     inspect a local JSON export offline
     chatlog-keeper qq      --days N --out DIR    export your QQ history    -> json + html
     chatlog-keeper wechat  --days N --out DIR    export your WeChat history -> json + html
     chatlog-keeper images  --src DIR --out DIR   decrypt your WeChat .dat images -> jpg/png
@@ -22,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import stat
 import sys
@@ -33,6 +35,7 @@ from typing import Union, Any, Iterator
 
 from chatlog_keeper import (
     active_key,
+    inbox,
     key_recovery_protocol,
     native_account_binding,
     participant_directory,
@@ -852,7 +855,10 @@ def _wx_msg_to_dict(m, self_wxid: str = "", account_id: str = "") -> dict:
     ts = getattr(m, "timestamp", None)
     ts_epoch = ts.timestamp() if hasattr(ts, "timestamp") else None
     sender_wxid = getattr(m, "sender", None)
-    is_self = bool(self_wxid and sender_wxid and self_wxid.startswith(str(sender_wxid)))
+    # A data directory may append a four-hex suffix. An arbitrary prefix
+    # shared with another sender is not sufficient evidence of authorship.
+    bare_id = re.sub(r"_[0-9a-fA-F]{4}$", "", self_wxid or "")
+    is_self = bool(sender_wxid and str(sender_wxid) in (self_wxid, bare_id))
     conversation_id = str(getattr(m, "chat_name", None) or "")
     is_group_chat = bool(
         getattr(m, "is_group_chat", False) or conversation_id.endswith("@chatroom")
@@ -2758,6 +2764,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("probe", help="report what's available on this machine + key status")
+    inbox.add_parser(sub)
 
     p_stream = sub.add_parser(
         "message-stream-v1",
@@ -2941,8 +2948,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
 
+    # An archive operation must not probe clients or touch unrelated runtime state.
+    if args.cmd == "inbox":
+        return _print_json(inbox.run(args))
+
     # A hard-killed Active Key helper may have left a private transcript in the
-    # system temp root.  Every CLI entry point attempts exact dead-owner
+    # system temp root.  Client commands attempt exact dead-owner
     # scavenging; a new private Active run fails closed if cleanup is uncertain.
     transcript_cleanup_ok = True
     try:

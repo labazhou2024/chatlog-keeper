@@ -59,25 +59,20 @@
 ——多数现有工具依赖的方式——在这些版本上**取不到 key**。chatlog-keeper 会对这些
 版本自动回退到“取一次”的调试器方式（见[封号风险](#封号风险)）。
 
-## 与同类工具对比
+## 无需登录的离线体验
 
-一份客观的快照（**截至 2026-06**；star 数与维护状态会随时间变化，请以各仓库实际为准）：
+安装当前源码后，从仓库根目录试用随附的合成记录。命令只读指定的文件。
 
-| 工具 | Star | 最近更新 | 微信 | QQ | 平台 | 备注 |
-|---|---|---|---|---|---|---|
-| **chatlog-keeper**（本项目） | — | 2026-07 | ≤4.0 **+ 4.1.x** | ✅ NTQQ | Windows + macOS arm64 + Linux x86_64 | 被动扫描 + 带签名门禁的主动流程 |
-| [WeChatMsg / 留痕](https://github.com/LC044/WeChatMsg) | 41k+ | 2025-12 | ≤4.0 | ❌ | Windows | 功能丰富的 GUI；作者声明**不再更新** |
-| [PyWxDump](https://github.com/xaoyaoo/PyWxDump) | 9k+ | 2025-10 | 3.x–4.0 | ❌ | Windows | 仓库描述现为“删库”；已停更 |
-| [chatlog](https://github.com/sjzar/chatlog) | 9k+ | 2025-10 | ≤4.0 | ❌ | 跨平台 | Go；提供 HTTP/MCP API |
-| [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) | 4k+ | 2026-06 | 4.0 | ❌ | Win/macOS/Linux | 活跃；仅内存扫描 |
+```bash
+python -m chatlog_keeper.cli inbox threads --archive examples/inbox.json
+python -m chatlog_keeper.cli inbox read --archive examples/inbox.json --thread 7857816c94877b739c1cb9c50d146287
+python -m chatlog_keeper.cli inbox draft --archive examples/inbox.json --thread dd9e688aaf5a855dffc936632b65ce6c --text-file examples/draft.txt
+```
 
-chatlog-keeper 的不同之处：它是这里唯一能处理 **微信 4.1.10.31+**（key 已离开
-明文内存）、并且**同时导出 QQ（NTQQ）**而不只是微信的工具。
+`inbox` 可列会话、搜索、续读和预览草稿。它读取导出的 JSON，不连接客户端，不会发送消息。
+个人归档中的标识和正文属于隐私，请勿把命令输出贴进公开 issue。
 
-它仍是一个新项目，并且刻意以 CLI 为先（JSON/HTML，无内置分析）；macOS 独立包目前
-只覆盖 Apple Silicon，Linux 独立包只覆盖官方 x86_64 客户端（不含 Wine）。详见
-[Linux 说明](docs/linux.zh.md)。本项目的定位是*在正式发布的桌面平台兼容当前微信
-+ QQ，且本地与法律边界清晰*。
+[使用与限制](docs/inbox.zh.md) · [本次更新](CHANGELOG.md) · [收发 CLI 规划草案](docs/messaging-roadmap.zh.md)
 
 ## 安装
 
@@ -89,15 +84,20 @@ cd chatlog-keeper
 python -m pip install .
 ```
 
-正式 tag 还提供 Windows `chatlog-keeper.exe`、Apple Silicon
-`chatlog-keeper-macos-arm64`，以及 Ubuntu/Debian 官方客户端用的
-`chatlog-keeper-linux-x86_64`。Mac / Linux 独立包已经内置只读 helper；源码安装
+本文档跟随当前源码。请核对所选版本的实际发布文件。
+[v0.3.5](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v0.3.5)
+和 [v0.3.7-preview](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v0.3.7-preview)
+仅附带 Windows `chatlog-keeper.exe` 与 Apple Silicon `chatlog-keeper-macos-arm64`。
+需要 Linux 或 `inbox` 时，请从包含该功能的源码版本安装。
+Linux 的构建目标为 Ubuntu/Debian 官方 x86_64 客户端。
+Mac / Linux 独立包内置只读 helper，源码安装
 会在首次取 key 时编译这段可审计的 C helper，因此 macOS 需要 Xcode Command Line
 Tools，Linux 需要 `build-essential`。
 Linux 微信的内部 KDF 捕获还需要系统安装带 Python 支持的 GDB。
 
 请从同一个 [GitHub Release](https://github.com/labazhou2024/chatlog-keeper/releases)
-下载可执行文件及其对应的 `.sha256`，保留原始文件名并在运行前校验：
+下载可执行文件及对应的 `.sha256`，保留原始文件名并在运行前校验。
+仅使用所选平台和版本 `--help` 中列出的命令，未附带该平台文件时跳过对应步骤。
 
 ```powershell
 # Windows PowerShell
@@ -133,8 +133,8 @@ chmod 755 chatlog-keeper-linux-x86_64
 ./chatlog-keeper-linux-x86_64 participant-directory-v1 --capabilities
 ```
 
-每个 Release 还包含从对应 tag commit 确定性生成的
-`chatlog-keeper-v*-source.tar.gz`，以及 Windows、macOS、Linux 各自的 canonical
+当前发布流程还会从对应 tag commit 确定性生成
+`chatlog-keeper-v*-source.tar.gz`，以及各发布平台的 canonical
 approved artifact descriptor；它们旁边都有独立 `.sha256`，校验方式相同。
 descriptor 引用同一个 source bundle，并同时声明四项冻结的本机 IPC 协议能力，使
 宿主能够把下载的可执行文件与精确源码绑定。

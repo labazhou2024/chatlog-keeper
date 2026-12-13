@@ -61,29 +61,22 @@ the process heap, so a passive memory scan — what most existing tools rely on 
 no longer finds it on those builds. chatlog-keeper falls back to a one-time
 debugger extraction for them (see [Account-ban risk](#account-ban-risk)).
 
-## How it compares
+## Try it without logging in
 
-A factual snapshot of similar open-source tools (**as of 2026-06**; star counts
-and maintenance status change over time — please check each repo yourself):
+After installing this source revision, run these commands from the repository root
+with the fictional conversations in `examples/`.
 
-| Tool | Stars | Last update | WeChat | QQ | Platform | Notes |
-|---|---|---|---|---|---|---|
-| **chatlog-keeper** (this) | — | 2026-07 | ≤4.0 **+ 4.1.x** | ✅ NTQQ | Windows + macOS arm64 + Linux x86_64 | passive scan + guarded active fallback |
-| [WeChatMsg / 留痕](https://github.com/LC044/WeChatMsg) | 41k+ | 2025-12 | ≤4.0 | ❌ | Windows | feature-rich GUI; author states it is **no longer updated** |
-| [PyWxDump](https://github.com/xaoyaoo/PyWxDump) | 9k+ | 2025-10 | 3.x–4.0 | ❌ | Windows | repo description now reads "删库"; inactive |
-| [chatlog](https://github.com/sjzar/chatlog) | 9k+ | 2025-10 | ≤4.0 | ❌ | cross-platform | Go; HTTP/MCP API |
-| [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) | 4k+ | 2026-06 | 4.0 | ❌ | Win/macOS/Linux | active; memory-scan only |
+```bash
+python -m chatlog_keeper.cli inbox threads --archive examples/inbox.json
+python -m chatlog_keeper.cli inbox read --archive examples/inbox.json --thread 7857816c94877b739c1cb9c50d146287
+python -m chatlog_keeper.cli inbox draft --archive examples/inbox.json --thread dd9e688aaf5a855dffc936632b65ce6c --text-file examples/draft.txt
+```
 
-Where chatlog-keeper differs: it is the one here that handles **WeChat
-4.1.10.31+** (where the key left plaintext memory) and that also exports **QQ
-(NTQQ)**, not just WeChat.
+`inbox` lists conversations, searches, resumes reading and previews drafts from
+exported JSON. It never connects to the chat client or sends messages. Keep
+the output from your own archives out of public issues.
 
-What it is **not**: it is still a young, deliberately CLI-first project
-(JSON/HTML, no built-in analytics). The macOS release currently targets Apple
-Silicon; the Linux release targets official x86_64 Tencent clients, not Wine.
-See [Linux setup](docs/linux.md). The niche is *current WeChat compatibility +
-QQ on the desktop platforms we officially ship, with a clear legal and
-local-only boundary*.
+[Usage and limits](docs/inbox.md) · [Changes](CHANGELOG.md) · [Messaging proposal (中文)](docs/messaging-roadmap.zh.md)
 
 ## Install
 
@@ -95,9 +88,12 @@ cd chatlog-keeper
 python -m pip install .
 ```
 
-Tagged releases also provide a standalone `chatlog-keeper.exe` for Windows,
-`chatlog-keeper-macos-arm64` for Apple Silicon, and
-`chatlog-keeper-linux-x86_64` for official Ubuntu/Debian clients. The
+The documentation tracks this source revision. Check the files attached to
+your chosen tag. [v0.3.5](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v0.3.5)
+and [v0.3.7-preview](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v0.3.7-preview)
+include `chatlog-keeper.exe` and `chatlog-keeper-macos-arm64`. For Linux or
+`inbox`, use a source revision that includes the feature. The Linux build
+targets official x86_64 Ubuntu/Debian clients. The
 standalone Mac and Linux builds contain their read-only helpers; a source
 install compiles those tiny audited C helpers on first key scan and therefore
 needs Xcode Command Line Tools on macOS or `build-essential` on Linux.
@@ -105,7 +101,8 @@ Linux WeChat's internal KDF capture also requires system GDB with Python support
 
 Download the executable and its matching `.sha256` file from the same
 [GitHub Release](https://github.com/labazhou2024/chatlog-keeper/releases). Verify
-the original filename before running it:
+the original filename before running it. Use only the commands available in
+that build's `--help`. Skip platforms absent from the release.
 
 ```powershell
 # Windows PowerShell
@@ -141,9 +138,9 @@ chmod 755 chatlog-keeper-linux-x86_64
 ./chatlog-keeper-linux-x86_64 participant-directory-v1 --capabilities
 ```
 
-Each release also contains a deterministic `chatlog-keeper-v*-source.tar.gz`
-made from the tagged commit and one canonical approved artifact descriptor per
-platform. Their adjacent `.sha256` files are verified in the same way. The
+The current release workflow builds a deterministic `chatlog-keeper-v*-source.tar.gz`
+from the tagged commit and one canonical approved artifact descriptor per
+published platform. Their adjacent `.sha256` files are verified in the same way. The
 descriptors identify the same source bundle and list all four frozen local IPC
 protocol capabilities, so a host can bind the downloaded executable to its exact
 source.

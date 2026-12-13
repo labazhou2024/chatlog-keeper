@@ -123,8 +123,8 @@ chatlog-keeper qq --days 7 --out ./out
 ```
 
 A source install compiles the tiny C helpers on first use and therefore needs
-`gcc` or `clang` (`sudo apt install build-essential`). The standalone
-`chatlog-keeper-linux-x86_64` release already contains the compiled helpers.
+`gcc` or `clang` (`sudo apt install build-essential`). When available, the standalone
+`chatlog-keeper-linux-x86_64` build includes the compiled helpers.
 The internal KDF path additionally requires system `gdb` with Python support
 (`sudo apt install gdb`), including for standalone releases. It does not use
 Frida, change Yama, or require root.
@@ -151,6 +151,9 @@ Frida, change Yama, or require root.
 
 ## Current release boundary
 
-The standalone Linux asset is x86_64-only. aarch64 Ubuntu can run the Python
+The Linux build targets x86_64. Check the chosen
+[release assets](https://github.com/labazhou2024/chatlog-keeper/releases).
+Neither `v0.3.5` nor `v0.3.7-preview` includes a Linux binary. Use a source
+revision with Linux support. aarch64 Ubuntu can run the Python
 source build, but it is not part of the frozen GitHub Release gate. Wine and
 deepin-wine Windows clients are not supported.

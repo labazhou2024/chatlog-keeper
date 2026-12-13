@@ -1,5 +1,21 @@
 # 用法示例 / Usage Examples
 
+## 离线体验 / Offline demo
+
+在仓库根目录运行下列命令即可体验合成的微信和 QQ 会话，无需客户端、登录或真实数据。
+Run from the repository root with the included fictional conversations. No login required.
+
+```bash
+python -m chatlog_keeper.cli inbox threads --archive examples/inbox.json
+python -m chatlog_keeper.cli inbox read --archive examples/inbox.json --thread 7857816c94877b739c1cb9c50d146287 --limit 1
+python -m chatlog_keeper.cli inbox draft --archive examples/inbox.json --thread dd9e688aaf5a855dffc936632b65ce6c --text-file examples/draft.txt --show-text
+```
+
+草稿只预览，`sent` 始终为 `false`。详见 [离线收件箱](../docs/inbox.zh.md)。
+Drafts are previews only. See [Offline inbox](../docs/inbox.md) for search and pagination.
+
+## 使用自己的数据 / Using your own data
+
 > 前提 / Prerequisite：在本机登录**你自己**的 QQ / 微信。本工具只读取属于你自己的本地数据。
 > Be logged into **your own** QQ / WeChat on this machine; the tool only reads data that belongs to you.
 
