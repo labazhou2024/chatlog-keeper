@@ -1,0 +1,2 @@
+{"event":"message","event_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","source":"wechat","observed_at":104,"direction":"unknown","record":{"account_id":"demo-owner","conversation_type":"direct","conversation_id":"demo-friend","sender_wxid":"demo-owner","is_self":true,"msg_type":1,"server_id":"synthetic-example","ts":102,"content":"明天上午十点，图书馆门口见。\n","source_offset":"wechat_server:synthetic-example"}}
+{"event":"window_end","source":"wechat","since":100,"until":103,"observed_at":104,"coverage":"local_only","records":1,"emitted":1}

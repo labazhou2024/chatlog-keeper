@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 _SIDECAR_SUFFIXES = ("-wal", "-shm")
+_EDGE_SIZE = 4096
 _MAX_SNAPSHOT_ATTEMPTS = 3
 _SQLITE_WALINDEX_LOCK_OFFSET = 120
 _SQLITE_WAL_MUTATION_LOCKS = 3
+_Signature = tuple[tuple[str, bool, int, int, str], ...]
 
 
 def _copy_file(source: Path, destination: Path) -> None:
@@ -34,17 +36,20 @@ def _copy_file(source: Path, destination: Path) -> None:
 def _file_fingerprint(path: Path, size: int) -> str:
     """Hash bounded edge content so mmap/in-place sidecar writes are visible."""
     digest = hashlib.blake2b(digest_size=16)
-    with path.open("rb") as handle:
-        digest.update(handle.read(4096))
-        if size > 4096:
-            handle.seek(max(4096, size - 4096))
-            digest.update(handle.read(4096))
+    # A larger default buffer can read unused pages before the seek. Keep
+    # buffered short-read handling, and read adjacent edge ranges in one go.
+    with path.open("rb", buffering=_EDGE_SIZE) as handle:
+        if _EDGE_SIZE < size <= 2 * _EDGE_SIZE:
+            digest.update(handle.read(2 * _EDGE_SIZE))
+        else:
+            digest.update(handle.read(_EDGE_SIZE))
+            if size > 2 * _EDGE_SIZE:
+                handle.seek(size - _EDGE_SIZE)
+                digest.update(handle.read(_EDGE_SIZE))
     return digest.hexdigest()
 
 
-def _family_signature(
-    db_path: Path,
-) -> tuple[tuple[str, bool, int, int, str], ...]:
+def _family_signature(db_path: Path) -> _Signature:
     """Detect both metadata changes and in-place WAL-index generation changes."""
     signature = []
     for suffix in ("", *_SIDECAR_SUFFIXES):
@@ -65,9 +70,7 @@ def _family_signature(
     return tuple(signature)
 
 
-def _main_wal_signature(
-    db_path: Path,
-) -> tuple[tuple[str, bool, int, int, str], ...]:
+def _main_wal_signature(db_path: Path) -> _Signature:
     """Fingerprint the durable files while SQLite's WAL locks are held."""
     signature = []
     for suffix in ("", "-wal"):
@@ -82,6 +85,21 @@ def _main_wal_signature(
                 (suffix, True, stat.st_size, stat.st_mtime_ns, fingerprint)
             )
     return tuple(signature)
+
+
+def _copy_family(db_path: Path, snapshot: Path, before: _Signature) -> None:
+    """Copy only members witnessed by the opening signature.
+
+    A transient sidecar can appear and disappear between matching signatures.
+    Never add it to this generation. A missing expected file forces a retry.
+    """
+    _copy_file(db_path, snapshot)
+    for suffix, present, *_ in before[1:]:
+        if present:
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if not sidecar.is_file():
+                raise FileNotFoundError(sidecar)
+            _copy_file(sidecar, snapshot.with_name(snapshot.name + suffix))
 
 
 @contextmanager
@@ -180,11 +198,7 @@ def snapshot_db_family(
                 )
                 destination.unlink(missing_ok=True)
             try:
-                _copy_file(db_path, snap)
-                for suffix in _SIDECAR_SUFFIXES:
-                    sidecar = db_path.with_name(db_path.name + suffix)
-                    if sidecar.is_file():
-                        _copy_file(sidecar, snap.with_name(snap.name + suffix))
+                _copy_family(db_path, snap, before)
             except FileNotFoundError:
                 continue
             if before == _family_signature(db_path):
@@ -257,19 +271,12 @@ def snapshot_db_families(db_paths: Iterable[Path]) -> Iterator[dict[Path, Path]]
                     target.unlink(missing_ok=True)
             try:
                 for path in paths:
-                    snapshot = snapshots[path]
-                    _copy_file(path, snapshot)
-                    for suffix in _SIDECAR_SUFFIXES:
-                        sidecar = path.with_name(path.name + suffix)
-                        if sidecar.is_file():
-                            _copy_file(
-                                sidecar,
-                                snapshot.with_name(snapshot.name + suffix),
-                            )
+                    _copy_family(path, snapshots[path], before[path])
             except FileNotFoundError:
                 continue
-            after = {path: _family_signature(path) for path in paths}
-            if before == after:
+            # A single mismatch invalidates the complete set. The next attempt
+            # always starts with a fresh signature for every family.
+            if all(before[path] == _family_signature(path) for path in paths):
                 yield dict(snapshots)
                 return
         raise OSError(

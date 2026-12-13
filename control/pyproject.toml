@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatlog-control"
+version = "1.0.0"
+description = "Offline draft previews and record comparisons for chatlog-keeper"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+chatlog-control = "chatlog_control.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["chatlog_control*"]

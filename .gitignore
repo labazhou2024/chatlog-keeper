@@ -9,6 +9,19 @@
 /output/
 *_messages.json
 *_messages.html
+/private/
+*.watch.json
+*.watch.json.lock
+*.sqlite3
+*.sqlite3-*
+*.desktop-profile.json
+*.scope.json
+*.context.json
+*.window.ndjson
+*.window.jsonl
+*.draft.txt
+control/build/
+control/dist/
 
 # --- decryption keys & secrets ---
 *.key

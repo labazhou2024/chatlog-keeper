@@ -1,0 +1,17 @@
+[
+  {
+    "account_id": "demo-owner", "conversation_type": "direct", "conversation_id": "demo-friend",
+    "chat_room": "小林", "sender": "小林", "ts": 1700000000, "is_self": false,
+    "content": "明天去图书馆吗？"
+  },
+  {
+    "account_id": "demo-owner", "conversation_type": "direct", "conversation_id": "demo-friend",
+    "chat_room": "小林", "sender": "我", "ts": 1700000000, "is_self": true,
+    "content": "好，上午见。"
+  },
+  {
+    "account_id": "demo-owner", "conversation_type": "group", "conversation_id": "demo-room",
+    "chat_uid": "demo-room", "sender_name": "小叶", "ts": 1700000001, "is_self": false,
+    "content": "读书会的书单已经更新。"
+  }
+]

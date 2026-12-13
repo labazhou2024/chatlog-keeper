@@ -205,7 +205,7 @@ def test_sqlite_authorizer_allows_fixed_reader_shape_and_denies_attacks() -> Non
 
 
 def test_helper_launch_oserror_is_stable_and_path_free(monkeypatch) -> None:
-    private_path = r"C:\Users\private\plaintext.db"
+    private_path = r"C:\synthetic-fixture\private\plaintext.db"
 
     def fail(*_args, **_kwargs):
         raise OSError(private_path)

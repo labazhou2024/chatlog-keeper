@@ -1165,6 +1165,7 @@ _WX_APPMSG_LOCATION = 17
 _WX_APPMSG_MERGED_FORWARD = 19  # 合并转发
 _WX_APPMSG_MINIPROGRAM = 33  # 小程序
 _WX_APPMSG_VIDEOACCT = 35    # 视频号
+_WX_APPMSG_FINDER_FEED = 51  # 视频号动态
 _WX_APPMSG_REFERMSG = 57     # 引用消息 (回复)
 _WX_APPMSG_TRANSFER = 2000   # 转账
 _WX_APPMSG_REDPACKET = 2001  # 红包
@@ -1241,7 +1242,7 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
     if app_sub_type == _WX_APPMSG_TRANSFER:
         return "[转账]"
     if app_sub_type == _WX_APPMSG_REDPACKET:
-        return "[红包]"
+        return _format_redpacket_or_bill(appmsg, title)
     if app_sub_type == _WX_APPMSG_FILE:
         # 加 md5+size 锚点供 doc card 反向检索命中
         appattach = appmsg.find("appattach")
@@ -1266,6 +1267,8 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
         return f"[小程序: {title}]" if title else "[小程序]"
     if app_sub_type == _WX_APPMSG_VIDEOACCT:
         return f"[视频号: {title}]" if title else "[视频号]"
+    if app_sub_type == _WX_APPMSG_FINDER_FEED:
+        return _format_finder_feed(appmsg)
     if app_sub_type == _WX_APPMSG_MERGED_FORWARD:
         return _format_merged_forward(appmsg, title)
     if app_sub_type == _WX_APPMSG_LOCATION:
@@ -1278,6 +1281,47 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
         return f"[图片: {title}]" if title else "[图片]"
     # Unknown sub-type: keep title with type hint so reviewer can debug
     return f"[卡片 type={app_sub_type}: {title}]" if title else f"[卡片 type={app_sub_type}]"
+
+
+def _format_finder_feed(appmsg) -> str:
+    """Format AppMsg sub_type=51 (WeChat Channels / 视频号动态).
+
+    Type 51 puts a generic "upgrade WeChat" notice in <title>; real author and
+    caption live inside <finderFeed>.
+    """
+    feed = appmsg.find("finderFeed")
+    author = _xml_findtext(feed, "nickname")
+    desc = _xml_findtext(feed, "desc")
+    if author and desc:
+        return f"[视频号 {author}: {desc}]"
+    if desc:
+        return f"[视频号: {desc}]"
+    if author:
+        return f"[视频号 {author}]"
+    return "[视频号]"
+
+
+def _format_redpacket_or_bill(appmsg, title: str) -> str:
+    """Format AppMsg sub_type=2001 (red packet or <newaa> group bill)."""
+    # Scope labels to this payment, never to unrelated nested cards.
+    payment = appmsg.find("wcpayinfo")
+    if payment is None:
+        payment = appmsg
+    is_group_bill = payment.find("newaa") is not None
+    label = "群收款" if is_group_bill else "红包"
+    generic_titles = {"群收款", "微信红包", "红包"}
+    candidates = [
+        _xml_findtext(payment, "receivertitle"),
+        _xml_findtext(payment, "sendertitle"),
+    ]
+    if is_group_bill:
+        candidates.extend([
+            _xml_findtext(payment, "scenetext"),
+            _xml_findtext(payment, "newaa/scenetext"),
+            title,
+        ])
+    detail = next((c for c in candidates if c and c not in generic_titles), "")
+    return f"[{label}: {detail}]" if detail else f"[{label}]"
 
 
 def _format_link_card(appmsg, title: str) -> str:
@@ -1346,7 +1390,10 @@ def _format_refermsg(appmsg, title: str) -> str:
         return f"[引用] {title}".strip() if title else "[引用]"
     quoted_name = (_xml_findtext(refer, "displayname")
                    or _xml_findtext(refer, "fromusr"))
-    quoted_raw = _xml_findtext(refer, "content")
+    quoted_raw = (
+        _xml_findtext(refer, "content")
+        or _xml_findtext(refer, "ref_msg_text")
+    )
     orig_type_str = _xml_findtext(refer, "type")
     try:
         orig_type = int(orig_type_str) if orig_type_str else 0
@@ -1515,12 +1562,66 @@ def _decode_sticker_desc(desc_b64: str) -> Optional[str]:
 _GROUP_XML_PREFIX = re.compile(
     r"^[A-Za-z0-9_.\-]{1,64}(?:@[A-Za-z0-9_.\-]{1,32})?:\n(?=\s*<)"
 )
+_SYSMSG_PLACEHOLDER = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)\$")
+_SYSMSG_LIMIT = 200
 
 
 def _without_group_xml_prefix(content: str) -> str:
     """Remove a sender envelope only when its remainder is XML markup."""
     match = _GROUP_XML_PREFIX.match(content)
     return content[match.end():] if match is not None else content
+
+
+def _extract_sysmsg_template(content) -> Optional[str]:
+    """Expand explicit ``link_profile`` member nicknames in ``sysmsgtemplate``.
+
+    Only explicit nicknames present in ``link_list/link`` are substituted; missing,
+    ambiguous, blank, or non-profile placeholders return ``None`` so the caller
+    can use the original display text without looking up contacts.
+    """
+    if content is None:
+        return None
+    template = (content.findtext("template") or "").strip()
+    if not template:
+        return None
+    required = {match.group(1) for match in _SYSMSG_PLACEHOLDER.finditer(template)}
+    if not required:
+        return None
+
+    values: dict[str, str] = {}
+    for link in content.iterfind("link_list/link"):
+        name = link.get("name", "")
+        if name not in required:
+            continue
+        if name in values or link.get("type") != "link_profile":
+            return None
+        # Bound intermediate strings as well as the final summary. A separator
+        # or a placeholder may be repeated many times in a single notice.
+        joiner = link.findtext("separator", "、")[:_SYSMSG_LIMIT]
+        names = ""
+        for member in link.iterfind("memberlist/member"):
+            nicknames = member.findall("nickname")
+            if len(nicknames) != 1 or len(nicknames[0]):
+                return None
+            nickname = (nicknames[0].text or "").strip()
+            if not nickname:
+                return None
+            if len(names) < _SYSMSG_LIMIT:
+                names += (joiner if names else "") + nickname[:_SYSMSG_LIMIT]
+        if not names:
+            return None
+        values[name] = names[:_SYSMSG_LIMIT]
+    if not required.issubset(values):
+        return None
+    result = ""
+    start = 0
+    for match in _SYSMSG_PLACEHOLDER.finditer(template):
+        result += template[start:min(match.start(), start + _SYSMSG_LIMIT)]
+        result += values[match.group(1)]
+        if len(result) >= _SYSMSG_LIMIT:
+            return result[:_SYSMSG_LIMIT]
+        start = match.end()
+    return result + template[start:start + _SYSMSG_LIMIT - len(result)]
 
 
 def _extract_wechat_xml(content: str, msg_type: int) -> str:
@@ -1530,6 +1631,7 @@ def _extract_wechat_xml(content: str, msg_type: int) -> str:
     For msg_type=10000 (system notice), content can be either:
       - plain UTF-8 text ("X 邀请 Y 加入了群聊")
       - XML <sysmsg type="revokemsg"><revokemsg><content>X 撤回了一条消息</content></revokemsg></sysmsg>
+      - XML <sysmsg type="sysmsgtemplate">...</sysmsg> with explicit link_profile nicknames
       - XML <sysmsg type="..."><...></sysmsg> for other system events
 
     Covers type=34 voice / 48 location / 50 voip / 42 business_card. Voice STT
@@ -1550,6 +1652,14 @@ def _extract_wechat_xml(content: str, msg_type: int) -> str:
                 rev = sys_root.find(".//revokemsg/content")
                 if rev is not None and rev.text:
                     return f"[系统] {rev.text.strip()[:200]}"
+                if sys_root.tag == "sysmsg" and sys_root.get("type") == "sysmsgtemplate":
+                    # Do not fall through to raw member IDs when links precede
+                    # the template or the message has no displayable text.
+                    content_node = sys_root.find("sysmsgtemplate/content_template")
+                    display = (_extract_sysmsg_template(content_node)
+                               or _xml_findtext(content_node, "plain")
+                               or _xml_findtext(content_node, "template"))
+                    return f"[系统] {display}" if display else "[系统]"
                 # generic sysmsg: try to find any leaf text
                 for elem in sys_root.iter():
                     if elem.text and elem.text.strip() and elem.tag not in ("revoketime",):

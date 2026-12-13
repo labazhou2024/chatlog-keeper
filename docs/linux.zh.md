@@ -107,8 +107,8 @@ chatlog-keeper qq --days 7 --out ./out
 ```
 
 源码安装会在首次使用时编译这段可审计的 C helper，因此需要 `gcc` 或 `clang`
-（`sudo apt install build-essential`）。独立包
-`chatlog-keeper-linux-x86_64` 已经内置编译后的 helper。
+（`sudo apt install build-essential`）。如果所选版本提供
+`chatlog-keeper-linux-x86_64`，该独立包会内置编译后的 helper。
 内部 KDF 观察路径还需要系统安装带 Python 支持的 `gdb`（`sudo apt install gdb`），
 包括使用独立包时。此路径不使用 Frida，不更改 Yama，不需要 root。
 
@@ -131,5 +131,8 @@ chatlog-keeper qq --days 7 --out ./out
 
 ## 当前发布边界
 
-Linux 独立资产目前只提供 x86_64。aarch64 Ubuntu 可以运行 Python 源码版，但不在
+Linux 独立包的构建目标是 x86_64。请先查看该版本的
+[发布文件](https://github.com/labazhou2024/chatlog-keeper/releases)。
+`v0.3.5` 和 `v0.3.7-preview` 均未附带 Linux 包，使用 Linux 请从支持它的源码版本安装。
+aarch64 Ubuntu 可以运行 Python 源码版，但不在
 冻结 GitHub Release 验收范围内。Wine / deepin-wine 不受支持。

@@ -15,6 +15,119 @@ from chatlog_keeper.core import _snapshot, _wal
 from chatlog_keeper.core._snapshot import snapshot_db_families, snapshot_db_family
 
 
+@pytest.mark.parametrize("size", [0, 1, 4095, 4096, 4097, 8191, 8192, 8193, 32768, 1048576])
+def test_snapshot_fingerprint_keeps_the_same_bytes_without_read_ahead(tmp_path, size):
+    path = tmp_path / "sample.bin"
+    data = (bytes(range(251)) * (size // 251 + 1))[:size]
+    path.write_bytes(data)
+
+    class TracedFile:
+        raw_bytes = reads = seeks = 0
+
+        @contextmanager
+        def open(self, *args, **kwargs):
+            with path.open(*args, **kwargs) as self.file:
+                yield self
+
+        def read(self, count):
+            self.reads += 1
+            start = self.file.raw.tell()
+            block = self.file.read(count)
+            self.raw_bytes += self.file.raw.tell() - start
+            return block
+
+        def seek(self, position):
+            self.seeks += 1
+            return self.file.seek(position)
+
+    sample = TracedFile()
+    expected = data if size <= 8192 else data[:4096] + data[-4096:]
+    assert _snapshot._file_fingerprint(sample, size) == hashlib.blake2b(
+        expected, digest_size=16
+    ).hexdigest()
+    assert sample.raw_bytes == len(expected)
+    assert sample.reads == (1 if size <= 8192 else 2)
+    assert sample.seeks == (0 if size <= 8192 else 1)
+
+
+@contextmanager
+def _one_family(path, aggregate):
+    if aggregate:
+        with snapshot_db_families([path]) as copies:
+            yield copies[path]
+    else:
+        with snapshot_db_family(path) as copy:
+            yield copy
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+@pytest.mark.parametrize("initially_present", [False, True])
+def test_snapshot_sidecar_membership_is_bound_to_opening_signature(
+    tmp_path, monkeypatch, aggregate, initially_present
+):
+    db = tmp_path / "sample.db"
+    db.write_bytes(b"main")
+    wal = tmp_path / "sample.db-wal"
+    if initially_present:
+        wal.write_bytes(b"old")
+        original_mtime = wal.stat().st_mtime_ns
+    real_copy = _snapshot._copy_file
+    real_signature = _snapshot._family_signature
+    mains = []
+
+    def toggle_after_first_main(source, destination):
+        real_copy(source, destination)
+        if source == db:
+            mains.append(source)
+            if len(mains) == 1:
+                if initially_present:
+                    wal.unlink()
+                else:
+                    wal.write_bytes(b"transient")
+
+    def restore_before_next_check(path):
+        if len(mains) == 1:
+            if initially_present:
+                wal.write_bytes(b"old")
+                os.utime(wal, ns=(original_mtime, original_mtime))
+            else:
+                wal.unlink(missing_ok=True)
+        return real_signature(path)
+
+    monkeypatch.setattr(_snapshot, "_copy_file", toggle_after_first_main)
+    monkeypatch.setattr(_snapshot, "_family_signature", restore_before_next_check)
+    with _one_family(db, aggregate) as copy:
+        copied_wal = copy.with_name(copy.name + "-wal")
+        if initially_present:
+            assert copied_wal.read_bytes() == b"old"
+            assert len(mains) == 2
+        else:
+            assert not copied_wal.exists()
+            assert len(mains) == 1
+
+
+def test_aggregate_snapshot_stops_checking_invalid_sets_but_rechecks_all_on_retry(
+    tmp_path, monkeypatch
+):
+    paths = [tmp_path / f"{n}.db" for n in range(8)]
+    for path in paths:
+        path.write_bytes(b"before")
+    seen = []
+    real_signature = _snapshot._family_signature
+
+    def change_first_once(path):
+        if len(seen) == len(paths):
+            paths[0].write_bytes(b"after")
+        seen.append(path)
+        return real_signature(path)
+
+    monkeypatch.setattr(_snapshot, "_family_signature", change_first_once)
+    with snapshot_db_families(paths) as copies:
+        assert copies[paths[0]].read_bytes() == b"after"
+        assert all(copies[path].read_bytes() == b"before" for path in paths[1:])
+    assert seen == paths + paths[:1] + paths + paths
+
+
 def test_snapshot_copies_db_and_sidecars(tmp_path):
     db = tmp_path / "message_0.db"
     db.write_bytes(b"db")
