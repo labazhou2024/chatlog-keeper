@@ -1165,6 +1165,7 @@ _WX_APPMSG_LOCATION = 17
 _WX_APPMSG_MERGED_FORWARD = 19  # 合并转发
 _WX_APPMSG_MINIPROGRAM = 33  # 小程序
 _WX_APPMSG_VIDEOACCT = 35    # 视频号
+_WX_APPMSG_FINDER_FEED = 51  # 视频号动态
 _WX_APPMSG_REFERMSG = 57     # 引用消息 (回复)
 _WX_APPMSG_TRANSFER = 2000   # 转账
 _WX_APPMSG_REDPACKET = 2001  # 红包
@@ -1241,7 +1242,7 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
     if app_sub_type == _WX_APPMSG_TRANSFER:
         return "[转账]"
     if app_sub_type == _WX_APPMSG_REDPACKET:
-        return "[红包]"
+        return _format_redpacket_or_bill(appmsg, title)
     if app_sub_type == _WX_APPMSG_FILE:
         # 加 md5+size 锚点供 doc card 反向检索命中
         appattach = appmsg.find("appattach")
@@ -1266,6 +1267,8 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
         return f"[小程序: {title}]" if title else "[小程序]"
     if app_sub_type == _WX_APPMSG_VIDEOACCT:
         return f"[视频号: {title}]" if title else "[视频号]"
+    if app_sub_type == _WX_APPMSG_FINDER_FEED:
+        return _format_finder_feed(appmsg)
     if app_sub_type == _WX_APPMSG_MERGED_FORWARD:
         return _format_merged_forward(appmsg, title)
     if app_sub_type == _WX_APPMSG_LOCATION:
@@ -1278,6 +1281,40 @@ def _extract_appmsg(root, app_sub_type: int) -> str:
         return f"[图片: {title}]" if title else "[图片]"
     # Unknown sub-type: keep title with type hint so reviewer can debug
     return f"[卡片 type={app_sub_type}: {title}]" if title else f"[卡片 type={app_sub_type}]"
+
+
+def _format_finder_feed(appmsg) -> str:
+    """Format AppMsg sub_type=51 (WeChat Channels / 视频号动态).
+
+    Type 51 puts a generic "upgrade WeChat" notice in <title>; real author and
+    caption live inside <finderFeed>.
+    """
+    feed = appmsg.find("finderFeed")
+    author = _xml_findtext(feed, "nickname")
+    desc = _xml_findtext(feed, "desc")
+    if author and desc:
+        return f"[视频号 {author}: {desc}]"
+    if desc:
+        return f"[视频号: {desc}]"
+    if author:
+        return f"[视频号 {author}]"
+    return "[视频号]"
+
+
+def _format_redpacket_or_bill(appmsg, title: str) -> str:
+    """Format AppMsg sub_type=2001 (red packet or <newaa> group bill)."""
+    is_group_bill = appmsg.find(".//newaa") is not None
+    label = "群收款" if is_group_bill else "红包"
+    generic_titles = {"群收款"} if is_group_bill else {"微信红包", "红包"}
+    candidates = [
+        _xml_findtext(appmsg, ".//receivertitle"),
+        _xml_findtext(appmsg, ".//sendertitle"),
+    ]
+    if is_group_bill:
+        candidates.append(_xml_findtext(appmsg, ".//scenetext"))
+        candidates.append(title)
+    detail = next((c for c in candidates if c and c not in generic_titles), "")
+    return f"[{label}: {detail}]" if detail else f"[{label}]"
 
 
 def _format_link_card(appmsg, title: str) -> str:
@@ -1346,7 +1383,10 @@ def _format_refermsg(appmsg, title: str) -> str:
         return f"[引用] {title}".strip() if title else "[引用]"
     quoted_name = (_xml_findtext(refer, "displayname")
                    or _xml_findtext(refer, "fromusr"))
-    quoted_raw = _xml_findtext(refer, "content")
+    quoted_raw = (
+        _xml_findtext(refer, "content")
+        or _xml_findtext(refer, "ref_msg_text")
+    )
     orig_type_str = _xml_findtext(refer, "type")
     try:
         orig_type = int(orig_type_str) if orig_type_str else 0
