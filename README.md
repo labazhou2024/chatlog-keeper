@@ -5,7 +5,7 @@
 
 English · [中文](README.zh.md)
 
-> **1.0.0 source candidate, unreleased.** Use `chatlog-keeper` to archive and read
+> **[Download v1.0.0](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v1.0.0).** Use `chatlog-keeper` to archive and read
 > local records. The separately installed [chatlog-control](control/README.md)
 > previews drafts and compares them with saved records offline. Neither tool
 > sends messages. A local match cannot establish delivery.
@@ -115,7 +115,7 @@ needs Xcode Command Line Tools on macOS or `build-essential` on Linux.
 Linux WeChat's internal KDF capture also requires system GDB with Python support.
 
 Download the executable and its matching `.sha256` file from the same
-[GitHub Release](https://github.com/labazhou2024/chatlog-keeper/releases). Verify
+[v1.0.0 Release](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v1.0.0). Verify
 the original filename before running it. Use only the commands available in
 that build's `--help`. Skip platforms absent from the release.
 
