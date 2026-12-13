@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html as _html
 import json
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
@@ -40,6 +41,18 @@ def _epoch(m: Dict[str, Any]) -> float:
 
 def _chat_of(m: Dict[str, Any]) -> str:
     return str(m.get("chat_uid") or m.get("chat_room") or "（未命名会话）")
+
+
+def conversation_key(m: dict, source: str = "chat") -> tuple[str, ...]:
+    """Use native identities first. Keep legacy IDs and display labels separate."""
+    if source == "chat":
+        source = str(m.get("source") or ("qq" if "chat_uid" in m else "wechat"))
+    owner = str(m.get("account_id") or "")
+    kind = str(m.get("conversation_type") or m.get("chat_kind") or "")
+    for field in ("conversation_id", "thread_id", "chat_uid", "chat_room"):
+        if m.get(field):
+            return source, owner, kind, field, str(m[field])
+    return source, owner, kind, "unknown", ""
 
 
 def _sender_of(m: Dict[str, Any]) -> str:
@@ -125,13 +138,13 @@ def export_html(messages: List[Dict[str, Any]], path, *,
     """
     p = Path(path)
     # group by conversation, each ordered by time
-    chats: Dict[str, List[Dict[str, Any]]] = {}
+    chats: Dict[tuple[str, ...], List[Dict[str, Any]]] = {}
     for m in messages:
-        chats.setdefault(_chat_of(m), []).append(m)
+        chats.setdefault(conversation_key(m, source), []).append(m)
     for lst in chats.values():
         lst.sort(key=_epoch)
 
-    def _last_ts(chat: str) -> float:
+    def _last_ts(chat: tuple[str, ...]) -> float:
         lst = chats[chat]
         return _epoch(lst[-1]) if lst else 0.0
 
@@ -148,10 +161,17 @@ def export_html(messages: List[Dict[str, Any]], path, *,
                  f"于 {datetime.now().strftime('%Y-%m-%d %H:%M')} 在本地生成</p>")
     parts.append("</header>")
 
-    # conversations ordered by most-recent activity first
+    # Use the latest title. Disambiguate repeated titles without exposing
+    # account IDs or previously hidden contact IDs in the keepsake.
+    labels = Counter(_chat_of(rows[-1]) for rows in chats.values())
+    seen = Counter()
     for chat in sorted(chats, key=_last_ts, reverse=True):
         msgs = chats[chat]
-        parts.append(f"<section class='chat'><h2 class='chat-title'>{esc(chat)}</h2>")
+        label = _chat_of(msgs[-1])
+        seen[label] += 1
+        if labels[label] > 1:
+            label = f"{label} · {seen[label]}/{labels[label]}"
+        parts.append(f"<section class='chat'><h2 class='chat-title'>{esc(label)}</h2>")
         last_day = None
         for m in msgs:
             ts = _epoch(m)

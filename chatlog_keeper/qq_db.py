@@ -3873,7 +3873,7 @@ class QQDBReader:
               "wxid_hash": str (sha16 of sender_id, for parity with WeChat),
               "sender_qq": int,
               "sender_name": str,
-              "content": str (max 1500),
+              "content": str (full decoded message),
               "msg_id": int|None,
               "chat_uid": str,   # group_id or buddy_uid as string
               "chat_kind": "group"|"friend",
@@ -3891,8 +3891,8 @@ class QQDBReader:
                 continue
             sid = str(m.sender or m.sender_name or "?")
             wxid_hash = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16]
-            content = (m.content or "").strip()
-            if not content:
+            content = m.content or ""
+            if not content.strip():
                 continue
             try:
                 sender_qq = int(m.sender) if m.sender and m.sender.isdigit() else 0
@@ -3914,7 +3914,7 @@ class QQDBReader:
                 "wxid_hash": wxid_hash,
                 "sender_qq": sender_qq,
                 "sender_name": m.sender_name or sid,
-                "content": content[:1500],
+                "content": content,
                 "msg_id": None,
                 "chat_uid": m.chat_uid or m.chat_name,
                 "chat_kind": "group" if is_group_chat else "friend",
