@@ -5,6 +5,17 @@
 
 English · [中文](README.zh.md)
 
+> **1.0.0 source candidate, unreleased.** Use `chatlog-keeper` to archive and read
+> local records. The separately installed [chatlog-control](control/README.md)
+> previews drafts and compares them with saved records offline. Neither tool
+> sends messages. A local match cannot establish delivery.
+
+For relocated data, `chatlog-keeper locate --source qq --within ./moved` checks
+one chosen folder and reports relative candidates. Use `--source wechat` for
+WeChat. Confirm the data root yourself before passing it to `receive` or `watch`
+with `--data-root`. Start a separate watch state for each root.
+[Command coverage and validation (中文)](docs/features.zh.md)
+
 ---
 
 What truly matters was never the app — it's the stories behind every
@@ -40,6 +51,10 @@ grouped by conversation and day — the way you remember it).
 - **QQ** — export your local NTQQ chat history
   ([database snapshot and authentication notes](docs/qq-snapshots.md))
 - **WeChat** — export your local WeChat chat history
+- **Local observations** — [receive and watch](docs/receive.zh.md) read one explicit
+  conversation over a bounded window or in a foreground polling loop.
+- **Optional offline review** — [preview and compare](control/README.md) text,
+  replies, group mentions, images and files using only the files you specify.
 - **WeChat images** — restore local `.dat` images back to `jpg` / `png`
 - **Windows + macOS + Linux** — one CLI and export format on Windows 11,
   Apple Silicon Macs, and official Ubuntu/Debian WeChat / QQ clients
@@ -76,7 +91,7 @@ python -m chatlog_keeper.cli inbox draft --archive examples/inbox.json --thread 
 exported JSON. It never connects to the chat client or sends messages. Keep
 the output from your own archives out of public issues.
 
-[Usage and limits](docs/inbox.md) · [Changes](CHANGELOG.md) · [Messaging proposal (中文)](docs/messaging-roadmap.zh.md)
+[Usage and limits](docs/inbox.md) · [Changes](CHANGELOG.md) · [Local records and drafts (中文)](docs/messaging-roadmap.zh.md)
 
 ## Install
 

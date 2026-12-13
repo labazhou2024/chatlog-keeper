@@ -5,6 +5,16 @@
 
 [English](README.md) · 中文
 
+> **1.0.0 源码候选，尚未发布。** `chatlog-keeper` 负责本地归档与读取。
+> 可另装 [chatlog-control](control/README.zh.md)，离线预览草稿并与已保存的记录比对。
+> 两个工具均不发送消息。本地匹配不能证明对方收到消息。
+
+资料迁移后，可用 `chatlog-keeper locate --source qq --within ./moved` 查看指定目录下的候选相对路径。
+微信改用 `--source wechat`。自行核对后，用 `--data-root` 把目录传给 `receive` 或 `watch`。
+每个目录请使用独立的续读状态文件。
+
+[1.0 完整命令与验证范围](docs/features.zh.md) · [数据迁移后查找目录](docs/locate.zh.md) · [按会话接收与续读](docs/receive.zh.md)
+
 ---
 
 我一直觉得，真正有意义的从来不是某个聊天软件，而是那一个个对话框背后的故事——
@@ -39,6 +49,8 @@
 - **QQ**：导出 NTQQ 本地聊天记录
   （[数据库快照与认证错误说明](docs/qq-snapshots.md)）
 - **微信**：导出 WeChat 本地聊天记录
+- **增量接收**：用 [receive 和 watch](docs/receive.zh.md) 对一个明确会话做定时段读取或前台轮询。只反映本机可见记录。
+- 另装 [chatlog-control](control/README.zh.md) 可离线预览和比对文本、引用、群提及、图片和文件。只读取指定文件。
 - **微信图片**：把本地 `.dat` 加密图片还原成 `jpg` / `png`
 - **Windows + macOS + Linux**：Windows 11、Apple Silicon Mac 与官方 Ubuntu/Debian
   微信 / QQ 使用同一套 CLI 和导出格式
@@ -72,7 +84,7 @@ python -m chatlog_keeper.cli inbox draft --archive examples/inbox.json --thread 
 `inbox` 可列会话、搜索、续读和预览草稿。它读取导出的 JSON，不连接客户端，不会发送消息。
 个人归档中的标识和正文属于隐私，请勿把命令输出贴进公开 issue。
 
-[使用与限制](docs/inbox.zh.md) · [本次更新](CHANGELOG.md) · [收发 CLI 规划草案](docs/messaging-roadmap.zh.md)
+[使用与限制](docs/inbox.zh.md) · [本次更新](CHANGELOG.md) · [本地记录与草稿](docs/messaging-roadmap.zh.md)
 
 ## 安装
 

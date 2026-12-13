@@ -144,6 +144,8 @@ jobs:
             --commit "${RELEASE_COMMIT}" \
             --version "${version}" \
             --output "dist_source/chatlog-keeper-v${version}-source.tar.gz"
+      - name: Check macOS and source inputs before upload
+        run: python packaging/check_distribution.py dist_exe dist_source
       - name: Upload macOS release inputs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -216,6 +218,8 @@ jobs:
             --executable dist_exe/chatlog-keeper-linux-x86_64
           python packaging/release_metadata.py checksum \
             --file dist_exe/chatlog-keeper-linux-x86_64
+      - name: Check Linux inputs before upload
+        run: python packaging/check_distribution.py dist_exe
       - name: Upload Linux release inputs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -385,6 +389,8 @@ jobs:
             --source-bundle ".\dist_source\chatlog-keeper-v${version}-source.tar.gz" `
             --output ".\dist_metadata\chatlog-keeper-v${version}-linux-x86_64.artifact.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check all distribution inputs before upload
+        run: python packaging/check_distribution.py dist_exe dist_macos dist_linux dist_source dist_metadata
       - name: Upload the complete release input set
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -482,5 +488,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "chatlog-keeper $RELEASE_TAG" \
-            --generate-notes \
+            --notes "See the [release notes](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_COMMIT/CHANGELOG.md) for features, platform status and limitations." \
             "${release_flags[@]}"

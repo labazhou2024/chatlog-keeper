@@ -9,6 +9,8 @@ Subcommands::
     chatlog-keeper probe                        what's available here + key status
     chatlog-keeper directory --source qq|wechat list accounts + conversations
     chatlog-keeper inbox threads|read|draft     inspect a local JSON export offline
+    chatlog-keeper locate                      find candidate stores in one chosen folder
+    chatlog-keeper receive|watch                 read one exact local conversation
     chatlog-keeper qq      --days N --out DIR    export your QQ history    -> json + html
     chatlog-keeper wechat  --days N --out DIR    export your WeChat history -> json + html
     chatlog-keeper images  --src DIR --out DIR   decrypt your WeChat .dat images -> jpg/png
@@ -37,10 +39,12 @@ from chatlog_keeper import (
     active_key,
     inbox,
     key_recovery_protocol,
+    locate,
     native_account_binding,
     participant_directory,
     participant_protocol,
     qq_db,
+    receive,
     stream_protocol,
     wechat_db,
     wechat_image,
@@ -2532,6 +2536,19 @@ def _run_message_stream_v1(
     )
 
 
+def run_local_message_stream(request, writer, cancellation, *, data_root=None) -> None:
+    """Reuse the bounded v1 reader without starting another process."""
+    try:
+        with _structured_output_silent_logs(), _message_stream_signal_handlers(cancellation):
+            _run_message_stream_v1(request, data_root=data_root, writer=writer,
+                                   cancellation=cancellation)
+    except _MessageStreamSourceUnavailable:
+        raise stream_protocol.MessageStreamProtocolError("source_unavailable") from None
+    except (qq_db.QQMessagePageCancelled, wechat_db.WeChatMessagePageCancelled):
+        cancellation.cancel()
+        raise stream_protocol.MessageStreamProtocolError("cancelled") from None
+
+
 def _emit_message_stream_error(
     writer: stream_protocol.NDJSONFrameWriter,
     code: str,
@@ -2755,8 +2772,16 @@ def _key_recovery_control_command(args) -> int:
 
 # ─── CLI ───────────────────────────────────────────────────────────────────────
 
+class _PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, '{"event":"error","code":"invalid_arguments"}\n')
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
+    arguments = sys.argv[1:] if argv is None else argv
+    private = arguments[:1] in (["receive"], ["watch"], ["inbox"], ["locate"])
+    parser = _PrivateParser if private else argparse.ArgumentParser
+    ap = parser(
         prog="chatlog-keeper",
         description="Decrypt and export YOUR OWN local QQ / WeChat history for "
                     "personal backup and nostalgia. Local-only; nothing is uploaded.",
@@ -2765,6 +2790,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("probe", help="report what's available on this machine + key status")
     inbox.add_parser(sub)
+    locate.add_parser(sub)
+    receive.add_parsers(sub)
 
     p_stream = sub.add_parser(
         "message-stream-v1",
@@ -2948,9 +2975,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
 
-    # An archive operation must not probe clients or touch unrelated runtime state.
+    # Local operations must not probe clients or touch unrelated runtime state.
     if args.cmd == "inbox":
         return _print_json(inbox.run(args))
+    if args.cmd == "locate":
+        return _print_json(locate.run(args))
+    if args.cmd in ("receive", "watch"):
+        return receive.run(args, run_local_message_stream)
 
     # A hard-killed Active Key helper may have left a private transcript in the
     # system temp root.  Client commands attempt exact dead-owner
