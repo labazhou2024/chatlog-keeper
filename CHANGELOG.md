@@ -1,8 +1,8 @@
 # Release notes
 
-## 1.0.0 · Release candidate under review
+## 1.0.0
 
-This source candidate adds an [offline inbox](docs/inbox.md) for QQ and WeChat
+Version 1.0.0 adds an [offline inbox](docs/inbox.md) for QQ and WeChat
 JSON exports. Try the [fictional example](examples/README.md) without logging in.
 The archive CLI and optional companion both work offline. Neither sends messages.
 

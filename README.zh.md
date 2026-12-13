@@ -5,7 +5,7 @@
 
 [English](README.md) · 中文
 
-> **1.0.0 源码候选，尚未发布。** `chatlog-keeper` 负责本地归档与读取。
+> **[下载 v1.0.0](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v1.0.0)。** `chatlog-keeper` 负责本地归档与读取。
 > 可另装 [chatlog-control](control/README.zh.md)，离线预览草稿并与已保存的记录比对。
 > 两个工具均不发送消息。本地匹配不能证明对方收到消息。
 
@@ -107,7 +107,7 @@ Mac / Linux 独立包内置只读 helper，源码安装
 Tools，Linux 需要 `build-essential`。
 Linux 微信的内部 KDF 捕获还需要系统安装带 Python 支持的 GDB。
 
-请从同一个 [GitHub Release](https://github.com/labazhou2024/chatlog-keeper/releases)
+请从同一个 [v1.0.0 发布页](https://github.com/labazhou2024/chatlog-keeper/releases/tag/v1.0.0)
 下载可执行文件及对应的 `.sha256`，保留原始文件名并在运行前校验。
 仅使用所选平台和版本 `--help` 中列出的命令，未附带该平台文件时跳过对应步骤。
 
