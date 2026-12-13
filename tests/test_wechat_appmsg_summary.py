@@ -172,6 +172,24 @@ def test_appmsg_type_2001_distinguishes_group_bill_and_keeps_redpacket_greeting(
     assert wechat_db._extract_wechat_xml(xml, 49) == expected
 
 
+def test_payment_summary_ignores_unrelated_nested_metadata():
+    xml = (
+        "<msg><appmsg><type>2001</type><title>微信红包</title>"
+        "<other><newaa/><receivertitle>Wrong card</receivertitle></other>"
+        "<wcpayinfo><sendertitle>新年快乐</sendertitle></wcpayinfo></appmsg></msg>"
+    )
+    assert wechat_db._extract_wechat_xml(xml, 49) == "[红包: 新年快乐]"
+
+
+def test_group_payment_summary_skips_generic_labels_and_bill_identifiers():
+    xml = (
+        "<msg><appmsg><type>2001</type><title>群收款</title>"
+        "<wcpayinfo><newaa><billno>synthetic-id</billno><scenetext>聚会</scenetext></newaa>"
+        "<receivertitle>微信红包</receivertitle></wcpayinfo></appmsg></msg>"
+    )
+    assert wechat_db._extract_wechat_xml(xml, 49) == "[群收款: 聚会]"
+
+
 @pytest.mark.parametrize("reader", ["date", "since", "page"])
 @pytest.mark.parametrize("compressed", [False, True])
 def test_enriched_appmsgs_survive_every_reader_with_group_prefix(reader, compressed):

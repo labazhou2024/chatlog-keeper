@@ -240,3 +240,37 @@ def test_sysmsgtemplate_preserves_revokemsg_plain_text_and_length_bound():
     result = wechat_db._extract_wechat_xml(long_xml, 10000)
     assert result.startswith('[系统] "NNN')
     assert len(result) == len("[系统] ") + 200
+
+
+def test_sysmsgtemplate_ambiguous_nickname_keeps_original_template():
+    xml = _invite_template_xml().replace(
+        "</nickname>", "</nickname><nickname>Second choice</nickname>", 1,
+    )
+    assert wechat_db._extract_wechat_xml(xml, 10000) == (
+        '[系统] "$username$"邀请"$names$"加入了群聊'
+    )
+
+
+@pytest.mark.parametrize("display, expected", [
+    ("<template>$name$</template>", "[系统] $name$"),
+    ("<plain>加入群聊</plain>", "[系统] 加入群聊"),
+    ("", "[系统]"),
+])
+def test_sysmsgtemplate_never_uses_member_id_as_fallback(display, expected):
+    xml = (
+        '<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template>'
+        '<link_list><link name="name" type="link_profile">'
+        "<memberlist><member><username>wxid_synthetic</username></member></memberlist>"
+        "</link></link_list>"
+        f"{display}</content_template></sysmsgtemplate></sysmsg>"
+    )
+    assert wechat_db._extract_wechat_xml(xml, 10000) == expected
+
+
+def test_sysmsgtemplate_bounds_intermediate_expansions():
+    xml = _invite_template_xml(
+        members=("Alex", "Bo", "Casey"), separator="=" * 1200, template="$names$" * 20,
+    )
+    root = wechat_db._parse_xml_strict(xml)
+    content = root.find("sysmsgtemplate/content_template")
+    assert wechat_db._extract_sysmsg_template(content) == "Alex" + "=" * 196

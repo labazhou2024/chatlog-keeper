@@ -1303,16 +1303,23 @@ def _format_finder_feed(appmsg) -> str:
 
 def _format_redpacket_or_bill(appmsg, title: str) -> str:
     """Format AppMsg sub_type=2001 (red packet or <newaa> group bill)."""
-    is_group_bill = appmsg.find(".//newaa") is not None
+    # Scope labels to this payment, never to unrelated nested cards.
+    payment = appmsg.find("wcpayinfo")
+    if payment is None:
+        payment = appmsg
+    is_group_bill = payment.find("newaa") is not None
     label = "群收款" if is_group_bill else "红包"
-    generic_titles = {"群收款"} if is_group_bill else {"微信红包", "红包"}
+    generic_titles = {"群收款", "微信红包", "红包"}
     candidates = [
-        _xml_findtext(appmsg, ".//receivertitle"),
-        _xml_findtext(appmsg, ".//sendertitle"),
+        _xml_findtext(payment, "receivertitle"),
+        _xml_findtext(payment, "sendertitle"),
     ]
     if is_group_bill:
-        candidates.append(_xml_findtext(appmsg, ".//scenetext"))
-        candidates.append(title)
+        candidates.extend([
+            _xml_findtext(payment, "scenetext"),
+            _xml_findtext(payment, "newaa/scenetext"),
+            title,
+        ])
     detail = next((c for c in candidates if c and c not in generic_titles), "")
     return f"[{label}: {detail}]" if detail else f"[{label}]"
 
@@ -1556,6 +1563,7 @@ _GROUP_XML_PREFIX = re.compile(
     r"^[A-Za-z0-9_.\-]{1,64}(?:@[A-Za-z0-9_.\-]{1,32})?:\n(?=\s*<)"
 )
 _SYSMSG_PLACEHOLDER = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)\$")
+_SYSMSG_LIMIT = 200
 
 
 def _without_group_xml_prefix(content: str) -> str:
@@ -1564,19 +1572,16 @@ def _without_group_xml_prefix(content: str) -> str:
     return content[match.end():] if match is not None else content
 
 
-def _extract_sysmsg_template(sys_root) -> Optional[str]:
+def _extract_sysmsg_template(content) -> Optional[str]:
     """Expand explicit ``link_profile`` member nicknames in ``sysmsgtemplate``.
 
     Only explicit nicknames present in ``link_list/link`` are substituted; missing,
     ambiguous, blank, or non-profile placeholders return ``None`` so the caller
-    keeps its existing fallback without guessing or looking up contacts.
+    can use the original display text without looking up contacts.
     """
-    if sys_root.tag != "sysmsg" or sys_root.get("type") != "sysmsgtemplate":
-        return None
-    content = sys_root.find("sysmsgtemplate/content_template")
     if content is None:
         return None
-    template = content.findtext("template")
+    template = (content.findtext("template") or "").strip()
     if not template:
         return None
     required = {match.group(1) for match in _SYSMSG_PLACEHOLDER.finditer(template)}
@@ -1584,28 +1589,39 @@ def _extract_sysmsg_template(sys_root) -> Optional[str]:
         return None
 
     values: dict[str, str] = {}
-    seen: set[str] = set()
-    for link in content.findall("link_list/link"):
+    for link in content.iterfind("link_list/link"):
         name = link.get("name", "")
         if name not in required:
             continue
-        if name in seen:
+        if name in values or link.get("type") != "link_profile":
             return None
-        seen.add(name)
-        if link.get("type") != "link_profile":
-            continue
-        members = link.findall("memberlist/member")
-        names = [member.findtext("nickname") for member in members]
-        if not names or any(not nickname or not nickname.strip() for nickname in names):
-            continue
-        separator = link.findtext("separator")
-        joiner = "、" if separator is None else separator
-        values[name] = joiner.join(
-            nickname for nickname in names if nickname is not None
-        )
+        # Bound intermediate strings as well as the final summary. A separator
+        # or a placeholder may be repeated many times in a single notice.
+        joiner = link.findtext("separator", "、")[:_SYSMSG_LIMIT]
+        names = ""
+        for member in link.iterfind("memberlist/member"):
+            nicknames = member.findall("nickname")
+            if len(nicknames) != 1 or len(nicknames[0]):
+                return None
+            nickname = (nicknames[0].text or "").strip()
+            if not nickname:
+                return None
+            if len(names) < _SYSMSG_LIMIT:
+                names += (joiner if names else "") + nickname[:_SYSMSG_LIMIT]
+        if not names:
+            return None
+        values[name] = names[:_SYSMSG_LIMIT]
     if not required.issubset(values):
         return None
-    return _SYSMSG_PLACEHOLDER.sub(lambda match: values[match.group(1)], template)
+    result = ""
+    start = 0
+    for match in _SYSMSG_PLACEHOLDER.finditer(template):
+        result += template[start:min(match.start(), start + _SYSMSG_LIMIT)]
+        result += values[match.group(1)]
+        if len(result) >= _SYSMSG_LIMIT:
+            return result[:_SYSMSG_LIMIT]
+        start = match.end()
+    return result + template[start:start + _SYSMSG_LIMIT - len(result)]
 
 
 def _extract_wechat_xml(content: str, msg_type: int) -> str:
@@ -1636,10 +1652,14 @@ def _extract_wechat_xml(content: str, msg_type: int) -> str:
                 rev = sys_root.find(".//revokemsg/content")
                 if rev is not None and rev.text:
                     return f"[系统] {rev.text.strip()[:200]}"
-                # sysmsgtemplate: expand explicit link_profile nicknames
-                expanded = _extract_sysmsg_template(sys_root)
-                if expanded and expanded.strip():
-                    return f"[系统] {expanded.strip()[:200]}"
+                if sys_root.tag == "sysmsg" and sys_root.get("type") == "sysmsgtemplate":
+                    # Do not fall through to raw member IDs when links precede
+                    # the template or the message has no displayable text.
+                    content_node = sys_root.find("sysmsgtemplate/content_template")
+                    display = (_extract_sysmsg_template(content_node)
+                               or _xml_findtext(content_node, "plain")
+                               or _xml_findtext(content_node, "template"))
+                    return f"[系统] {display}" if display else "[系统]"
                 # generic sysmsg: try to find any leaf text
                 for elem in sys_root.iter():
                     if elem.text and elem.text.strip() and elem.tag not in ("revoketime",):
