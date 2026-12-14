@@ -389,8 +389,16 @@ jobs:
             --source-bundle ".\dist_source\chatlog-keeper-v${version}-source.tar.gz" `
             --output ".\dist_metadata\chatlog-keeper-v${version}-linux-x86_64.artifact.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check out the distribution checker from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: .distribution-policy
+          sparse-checkout: packaging/check_distribution.py
+          sparse-checkout-cone-mode: false
       - name: Check all distribution inputs before upload
-        run: python packaging/check_distribution.py dist_exe dist_macos dist_linux dist_source dist_metadata
+        run: python .distribution-policy/packaging/check_distribution.py dist_exe dist_macos dist_linux dist_source dist_metadata
       - name: Upload the complete release input set
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -13,16 +13,32 @@ main = runpy.run_path(str(ROOT / "packaging" / "check_distribution.py"))["main"]
 @pytest.mark.parametrize("item", [
     "ghp_" + "z" * 30, "example@" + "gmail.com",
     "C:" + "\\Users\\" + "example-person\\data",
+    "C:" + "\\Users\\" + "一例\\data",
     "/home" + "/example-person/project",
     "-----BEGIN " + "PRIVATE KEY-----",
+    "github_" + "pat_" + "z" * 30,
+    "sk-" + "proj-" + "z" * 40,
 ])
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-16le"])
-def test_detects_sensitive_markers_without_echo(tmp_path, capsys, item, encoding):
+@pytest.mark.parametrize("encoding,prefix", [
+    ("utf-8", b""), ("utf-16le", b""), ("utf-16le", b"!"),
+    ("utf-16be", b""), ("utf-16be", b"!"),
+])
+def test_detects_sensitive_markers_without_echo(tmp_path, capsys, item, encoding, prefix):
     sample = tmp_path / "binary"
-    sample.write_bytes(item.encode(encoding))
+    sample.write_bytes(prefix + item.encode(encoding))
     assert main([str(tmp_path)]) == 1
     captured = capsys.readouterr()
     assert captured.out == "" and item not in captured.err and str(tmp_path) not in captured.err
+
+
+@pytest.mark.parametrize("encoding", ["utf-16le", "utf-16be"])
+def test_adjacent_utf16_records_do_not_form_a_private_token(tmp_path, encoding):
+    sample = tmp_path / "binary"
+    pieces = ("sk-", "v" * 40)
+    sample.write_bytes(("\x00".join(pieces)).encode(encoding))
+    assert main([str(sample)]) == 0
+    sample.write_bytes(("".join(pieces)).encode(encoding))
+    assert main([str(sample)]) == 1
 
 
 @pytest.mark.parametrize("name,code", [
@@ -47,3 +63,9 @@ def test_upload_steps_run_privacy_check_first():
     for platform, upload in (("macos", "macOS"), ("linux", "Linux"), ("windows", "the complete")):
         job = workflow.split("  build-" + platform + ":\n", 1)[1]
         assert job.index("check_distribution.py") < job.index("- name: Upload " + upload)
+
+    windows = workflow.split("  build-windows:\n", 1)[1].split("  publish-release:\n", 1)[0]
+    assert "ref: ${{ needs.release-ref-gate.outputs.release_commit }}" in windows
+    assert "ref: ${{ github.workflow_sha }}" in windows
+    assert "path: .distribution-policy" in windows
+    assert "check_distribution.py dist_exe dist_macos dist_linux dist_source dist_metadata" in windows
