@@ -1,6 +1,7 @@
 """Stop uploads on suspicious files or recognizable private data. Never print matches."""
 from __future__ import annotations
 
+import codecs
 import re
 import sys
 import tarfile
@@ -16,10 +17,43 @@ PRIVATE = re.compile(
     rb"|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"
     rb"|(?:sk-proj-|sk-)[a-z0-9_-]{32,}"
 )
+# Each alternative in PRIVATE has a fixed anchor. Avoid decoding large binary
+# files at alignments that cannot contain an encoded match.
+_UTF16_ANCHORS = (
+    "/home/", "/users", "\\users", "@gmail.com", "@outlook.com", "@qq.com",
+    "@163.com", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "sk-", "PRIVATE KEY-----",
+)
+_UTF16_PREFILTERS = tuple(
+    (encoding, re.compile(
+        b"|".join(re.escape(anchor.encode(encoding)) for anchor in _UTF16_ANCHORS),
+        re.IGNORECASE,
+    ))
+    for encoding in ("utf-16-le", "utf-16-be")
+)
 FORBIDDEN = (".db", ".db-shm", ".db-wal", ".sqlite", ".sqlite3", ".key", ".pem",
              ".env", ".pyc", ".log", ".watch.json", ".scope.json", ".desktop-profile.json",
              ".draft.txt", ".context.json", ".window.ndjson", ".window.jsonl",
              "_messages.json", "_messages.html")
+
+
+def _has_utf16_private(data: bytes) -> bool:
+    for encoding, pattern in _UTF16_PREFILTERS:
+        checked_alignments = set()
+        for marker in pattern.finditer(data):
+            alignment = marker.start() % 2
+            if alignment in checked_alignments:
+                continue
+            checked_alignments.add(alignment)
+            # Decode code units at this alignment. Keep whole NUL code points
+            # so strings in adjacent executable records stay separate.
+            decoded = codecs.decode(memoryview(data)[alignment:], encoding, "replace")
+            if PRIVATE.search(decoded.encode("utf-8")):
+                return True
+            del decoded
+            if len(checked_alignments) == 2:
+                break
+    return False
 
 
 def check(name, data):
@@ -28,9 +62,7 @@ def check(name, data):
             or set(path.parts) & {".git", ".venv", "__pycache__", "private"}
             or name.lower().endswith(FORBIDDEN)):
         raise ValueError("unexpected file")
-    if PRIVATE.search(name.encode()) or PRIVATE.search(data):
-        raise ValueError("review required")
-    if b"\x00" in data and PRIVATE.search(data.replace(b"\x00", b"")):
+    if PRIVATE.search(name.encode()) or PRIVATE.search(data) or _has_utf16_private(data):
         raise ValueError("review required")
 
 

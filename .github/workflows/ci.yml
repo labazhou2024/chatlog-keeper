@@ -213,6 +213,9 @@ jobs:
       - name: Build standalone executable
         shell: pwsh
         run: python -m PyInstaller packaging/chatlog_keeper.spec --noconfirm --clean --distpath dist_exe
+      - name: Check Windows distribution privacy
+        shell: pwsh
+        run: python packaging/check_distribution.py dist_exe
       - name: Verify standalone executable outside the build environment
         shell: pwsh
         run: |
